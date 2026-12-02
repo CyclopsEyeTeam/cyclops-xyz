@@ -86,3 +86,46 @@ test('live versions have plain numbers', () => {
   assert.match(xyz(root, ['rollback'], { cwd: folder }).out, /Live now: v1\b/);
   assert.match(xyz(root, ['liveapp']).out, /Live: v1 /);
 });
+
+test('promote --no-check and skipCheckOnly skip the check honestly, while XYZ_PROMOTE_CHANGED names what changed', () => {
+  const marker = join(tmp('chk-'), 'changed.txt');
+  const { root, folder, home } = adopted(
+    { 'app.js': 'v1', 'README.md': 'v1' },
+    { check: `printf "%s" "$XYZ_PROMOTE_CHANGED" > "${marker}"`, skipCheckOnly: ['*.md', 'docs/**'] },
+  );
+  // First promote has no live version yet so check runs.
+  assert.equal(xyz(root, ['promote'], { cwd: folder }).code, 0);
+  // Changing only a skipCheckOnly file skips the check automatically and notes it.
+  writeFileSync(join(folder, 'README.md'), 'v2');
+  const docProm = xyz(root, ['promote'], { cwd: folder });
+  assert.equal(docProm.code, 0);
+  assert.match(docProm.out, /skipCheckOnly/);
+  assert.equal(readFileSync(join(home, 'X/current/README.md'), 'utf8'), 'v2');
+  // Changing code runs the check and passes XYZ_PROMOTE_CHANGED.
+  writeFileSync(join(folder, 'app.js'), 'v2');
+  assert.equal(xyz(root, ['promote'], { cwd: folder }).code, 0);
+  assert.equal(readFileSync(marker, 'utf8'), 'app.js');
+  // --no-check skips even a failing check and notes it in the receipt.
+  const b = adopted({ 'app.js': 'v1' }, { check: 'exit 1' });
+  const forced = xyz(b.root, ['promote', '--no-check'], { cwd: b.folder });
+  assert.equal(forced.code, 0);
+  assert.match(forced.out, /check skipped \(--no-check\)/);
+  assert.equal(readFileSync(join(b.home, 'X/current/app.js'), 'utf8'), 'v1');
+});
+
+test('xyz lane --live starts cleanly from live X even when Y has other changes', () => {
+  const { root, folder, home } = adopted({ 'app.js': 'v1', 'notes.md': 'v1' });
+  assert.equal(xyz(root, ['promote'], { cwd: folder }).code, 0);
+  // Someone edits app.js in Y (unpromoted).
+  writeFileSync(join(folder, 'app.js'), 'broken-in-Y');
+  xyz(root, ['save', 'wip in Y'], { cwd: folder });
+  // Start a lane directly from live X.
+  const opened = xyz(root, ['lane', '--live', 'quick doc tweak', '--json'], { cwd: folder });
+  assert.equal(opened.code, 0);
+  const lane = JSON.parse(opened.out);
+  assert.equal(readFileSync(join(lane.path, 'app.js'), 'utf8'), 'v1', 'lane starts from live X, not Y');
+  writeFileSync(join(lane.path, 'notes.md'), 'v2');
+  assert.equal(xyz(root, ['promote'], { cwd: lane.path }).code, 0);
+  assert.equal(readFileSync(join(home, 'X/current/notes.md'), 'utf8'), 'v2');
+  assert.equal(readFileSync(join(home, 'X/current/app.js'), 'utf8'), 'v1', 'Y wip stayed out of X');
+});

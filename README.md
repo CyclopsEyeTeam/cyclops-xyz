@@ -222,7 +222,9 @@ they asked. A waiting one says whose check it is waiting for, and the test buffe
 
 Agents that edit Y directly can still be told apart: a Claude Code PostToolUse hook (`xyz touch --hook`,
 matcher `Edit|Write|MultiEdit|NotebookEdit`) signs each edited file, and the auto-saver then keeps one
-receipt per agent. `xyz promote --saved` makes live only what is kept, so nobody's half-done files ship.
+receipt per agent. Other agents with Claude-style hooks work the same way: Qoder CLI takes the same `hooks` block
+in `~/.qoder/settings.json` (SessionStart `xyz arrive --hook`; PostToolUse `xyz touch --hook --who qoder`, matcher
+`Edit|Write|Replace|MultiEdit|NotebookEdit`), and `--who` names whose edits they are. `xyz promote --saved` makes live only what is kept, so nobody's half-done files ship.
 
 ### Light from the first moment
 

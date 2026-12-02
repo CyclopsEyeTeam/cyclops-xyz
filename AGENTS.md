@@ -70,7 +70,7 @@ version-control ceremony: never ask them about commits, staging, branches or sav
   the person asked for it.
 
 **Who changed what**
-- With the edit hook installed (`xyz touch --hook` on Claude Code's PostToolUse for Edit/Write), every edit in
+- With the edit hook installed (`xyz touch --hook` on Claude Code's PostToolUse for Edit/Write; other agents add `--who <name>`, e.g. Qoder: `xyz touch --hook --who qoder`), every edit in
   Y is signed, and the auto-saver keeps one receipt per agent, so each agent's work can be undone alone.
 - `xyz changed` lists every unsaved file and who last edited it.
 - If a project is busy, xyz names who holds it; add `--wait` to wait while the holder is still running (or `--wait=45m` for at most that long) instead of retrying.

@@ -59,6 +59,8 @@ import { spawn, spawnSync } from 'node:child_process';
 import { RECORDER_IMPORT, RECORDER_URL } from './footprint.mjs';
 import { takeTurn, queueNow } from './queue.mjs';
 import { remoteAsked, remoteWhenBusy, runRemote, localOnlyOf } from './remote.mjs';
+import { scan, diff as diffTrees } from './scan.mjs';
+import { latestSnapshot, loadSnapshot } from './save.mjs';
 
 const VERSION = 2;
 
@@ -358,10 +360,41 @@ async function waitForQuiet(say) {
   return load() < CORES ? `waited ${waited}s for quiet` : `still busy after ${waited}s (${loadText()}), ran anyway`;
 }
 
+/** Relative paths changed in this tree (lane vs base, or Y vs live X / last save). */
+function changedPaths(p, root) {
+  const skip = [...(p.config.skip ?? []), '.xyz-lane', ...(p.config.deps ?? []), 'node_modules', '.venv', 'venv'];
+  let base = null;
+  try {
+    const { id } = JSON.parse(fs.readFileSync(path.join(root, '.xyz-lane'), 'utf8'));
+    base = JSON.parse(fs.readFileSync(path.join(p.z, 'lanes', id, 'base.json'), 'utf8'));
+  } catch {
+    let cur = null; try { cur = path.basename(fs.readlinkSync(path.join(p.x, 'current'))); } catch {}
+    base = cur ? loadSnapshot(p.z, cur).files : (latestSnapshot(p.z)?.files ?? {});
+  }
+  const now = scan(root, p.z, { skip, prev: base }).files;
+  const d = diffTrees(base, now);
+  return new Set([...d.added, ...d.changed, ...d.removed]);
+}
+
 // --- the run ------------------------------------------------------------------------------------------------------------
 export async function testCli({ p, rest, flags, who, fail }) {
   const root = treeRoot() ?? p.y;
-  const s = settings(p, root, flags, rest);
+  let filesArg = rest;
+  if (flags.changed && !rest.length) {
+    const tmp = settings(p, root, flags, []);
+    const changed = changedPaths(p, root);
+    if (!changed.size) { console.log('# xyz test --changed: no changed files; nothing to run.'); return; }
+    const buf = loadBuffer(tmp.buffer);
+    filesArg = tmp.all.filter((f) => {
+      if (changed.has(f)) return true;
+      const entry = buf.entries[f];
+      if (!entry) return true; // never recorded yet: run it
+      return entry.deps.some(([key]) => changed.has(key.slice(1)));
+    });
+    if (!filesArg.length) { console.log(`# xyz test --changed: 0 test files affected by ${changed.size} changed file${changed.size === 1 ? '' : 's'}.`); return; }
+    console.log(`# xyz test --changed: ${filesArg.length} test file${filesArg.length === 1 ? '' : 's'} affected by ${changed.size} changed file${changed.size === 1 ? '' : 's'}`);
+  }
+  const s = settings(p, root, flags, filesArg);
   if (!s.files.length) fail(`no test files match ${JSON.stringify(s.c.files ?? 'tests/*.test.mjs')} in ${root}. Say where they are in xyz.json: "tests": { "files": "..." }`);
   for (const f of s.files) if (!fs.existsSync(path.join(root, f))) fail(`no test file ${f} in ${root}`);
   if (!['node', 'strace', 'none'].includes(s.recorder)) fail(`xyz.json tests.recorder is "${s.recorder}"; it can be "node", "strace" or "none"`);

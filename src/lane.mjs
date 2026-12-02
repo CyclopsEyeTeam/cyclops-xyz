@@ -62,17 +62,24 @@ function removeEntry(root, rel) {
   for (let d = dirname(join(root, rel)); d.startsWith(root + '/'); d = dirname(d)) { try { if (readdirSync(d).length) break; rmdirSync(d); } catch { break; } }
 }
 
-/** Start a lane: a copy of Y as it is right now, numbered in order. */
-export function startLane(p, { why, who }) {
+/** Start a lane: a copy of Y as it is right now (or current live X with fromLive), numbered in order. */
+export function startLane(p, { why, who, fromLive = false }) {
   return withLock(p.z, () => {
+    let files;
+    if (fromLive) {
+      let cur = null; try { cur = basename(readlinkSync(join(p.x, 'current'))); } catch {}
+      if (!cur) throw new Error('nothing is live in X yet; start a lane from Y without --live');
+      files = SAVE.loadSnapshot(p.z, cur).files;
+    } else {
+      files = scan(p.y, p.z, { skip: skipFor(p), prev: latestSnapshot(p.z)?.files ?? {} }).files;
+    }
     mkdirSync(lanesZ(p), { recursive: true });
     const cf = join(lanesZ(p), 'counter');
     let n = 0; try { n = Number(readFileSync(cf, 'utf8')) || 0; } catch {}
     n = Math.max(n, ...listLanes(p, { all: true }).map(l => l.n), 0) + 1;
     writeAtomic(cf, String(n));
     const id = `L${n}`, path = join(p.home, 'lanes', `${id}-${slug(why)}`);
-    const { files } = scan(p.y, p.z, { skip: skipFor(p), prev: latestSnapshot(p.z)?.files ?? {} });
-    const lane = { id, n, who, why, at: Date.now(), path, status: 'open', home: p.home };
+    const lane = { id, n, who, why, at: Date.now(), path, status: 'open', home: p.home, ...(fromLive ? { fromLive: true } : {}) };
     putFiles(p, lane, 'base', files); putMeta(p, lane);
     mkdirSync(path, { recursive: true });
     for (const [rel, f] of Object.entries(files)) writeEntry(path, rel, f, p.z);
@@ -329,8 +336,8 @@ export function laneCli({ cmd, rest, flags, who, out, fail, here }) {
     case 'lane': {
       if (inLane && inLane.lane.status === 'open') fail(`you're already in lane ${inLane.lane.id}; land it first (xyz land) or work in it`);
       const why = rest.join(' ').trim(); if (!why) fail('say what the lane is for: xyz lane "team sharing"');
-      const p = here(null), l = startLane(p, { why, who });
-      return out(l, `Lane ${l.id} is yours: ${l.files} files, copied from Y as it is right now.\n  Work here: ${l.path}\n  Keep it safe as you go: xyz save "why"  (the auto-saver also keeps it)\n  When done:  xyz land   (merges into Y in order; clashes come back to you marked)`);
+      const p = here(null), fromLive = !!flags.live, l = startLane(p, { why, who, fromLive });
+      return out(l, `Lane ${l.id} is yours: ${l.files} files, copied from ${fromLive ? 'live X as it is right now' : 'Y as it is right now'}.\n  Work here: ${l.path}\n  Keep it safe as you go: xyz save "why"  (the auto-saver also keeps it)\n  When done:  xyz land   (merges into Y in order; clashes come back to you marked)`);
     }
     case 'lanes': {
       const p = inLane?.p ?? here(rest[0] ?? null), ls = listLanes(p, { all: !!flags.all });

@@ -4,6 +4,7 @@ import { join, basename, dirname } from 'node:path';
 import { spawnSync, execFileSync } from 'node:child_process';
 import { withLock } from './lock.mjs';
 import { save, latestSnapshot, loadSnapshot, writeSnapshot } from './save.mjs';
+import { diff } from './scan.mjs';
 import * as LANE from './lane.mjs';
 import { getReceipt } from './receipts.mjs';
 import { getBlob } from './store.mjs';
@@ -35,19 +36,34 @@ function receipt(p, who, kind, title, why, snapshot, before) {
   return writeReceipt(p.z, { id: nextId(p.z), kind, who, at: Date.now(), title, why, snapshot, before, added: [], removed: [], changed: [] });
 }
 
+function matchGlob(rel, pat) {
+  let re = '';
+  for (let i = 0; i < pat.length; i++) {
+    const c = pat[i];
+    if (c === '*' && pat[i + 1] === '*') { i++; if (pat[i + 1] === '/') { i++; re += '(?:.*/)?'; } else re += '.*'; }
+    else if (c === '*') re += '[^/]*';
+    else if (c === '?') re += '[^/]';
+    else re += c.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+  }
+  return new RegExp(`^${re}$`).test(rel);
+}
+
 /** saved: promote what is already kept (no sweep of Y, so other agents' unsaved work never ships),
  *  and run the check on that exact copy instead of on Y. from: a receipt id whose snapshot to promote.
+ *  skipCheck: skip p.config.check (recorded honestly in the receipt). Also skipped automatically when
+ *  p.config.skipCheckOnly globs match every file changed vs current live X.
  *  The project lock is held only to pick what to promote and to switch X — never during the check, which
  *  can take a long time — so other agents can keep saving and landing meanwhile. */
-export function promote(p, { who = 'agent', saved = false, from = null, lane = null, force = false } = {}) {
+export function promote(p, { who = 'agent', saved = false, from = null, lane = null, force = false, skipCheck = false, checkCmd = null } = {}) {
   const exact = saved || from || lane;
-  let laneInfo = null, baseLabel = null;
+  let laneInfo = null, baseLabel = null, liveFiles = null;
   const snap = withLock(p.z, () => {
+    const cur = current(p);
+    liveFiles = cur ? loadSnapshot(p.z, cur).files : null;
     if (lane) {
       // X = what is live now + only this lane's changes, as its own snapshot (Y's head is left alone)
       const { laneOnLive } = LANE;
-      const cur = current(p), live = cur ? loadSnapshot(p.z, cur).files : null;
-      laneInfo = laneOnLive(p, lane, live);
+      laneInfo = laneOnLive(p, lane, liveFiles);
       baseLabel = cur ? `v${versionNumber(p, cur)}` : 'Y where the lane started';
       const id = writeSnapshot(p.z, laneInfo.files, Date.now(), { head: false, note: `${laneInfo.lane.id} on top of ${baseLabel}` });
       return loadSnapshot(p.z, id);
@@ -61,12 +77,20 @@ export function promote(p, { who = 'agent', saved = false, from = null, lane = n
     if (!s) throw new Error('nothing saved yet to promote');
     return s;
   });
+  const dLive = liveFiles ? diff(liveFiles, snap.files) : null;
+  const changedVsLive = dLive ? [...dLive.added, ...dLive.changed, ...dLive.removed] : [];
+  const skipPats = [p.config.skipCheckOnly ?? []].flat().filter(Boolean);
+  const autoSkip = !skipCheck && !checkCmd && skipPats.length > 0 && changedVsLive.length > 0 && changedVsLive.every(rel => skipPats.some(pat => matchGlob(rel, pat)));
+  const activeCheck = checkCmd || p.config.check || null;
+  const runCheck = !!activeCheck && !skipCheck && !autoSkip;
+  const checkNote = skipCheck ? '; check skipped (--no-check)' : checkCmd ? `; check: ${checkCmd}` : autoSkip ? `; check skipped (only ${changedVsLive.length} skipCheckOnly file${changedVsLive.length === 1 ? '' : 's'} changed)` : '';
+  const changedEnv = changedVsLive.length ? { XYZ_PROMOTE_CHANGED: changedVsLive.join('\n') } : {};
   const version = snap.id, dir = join(p.x, 'versions', version);
-  const fail = (c, where) => new Error(`check failed${where} ("${p.config.check}", exit ${c.status}); nothing went live.\n${String(c.stdout + c.stderr).trim().split('\n').slice(-15).join('\n')}`);
+  const fail = (c, where) => new Error(`check failed${where} ("${activeCheck}", exit ${c.status}); nothing went live.\n${String(c.stdout + c.stderr).trim().split('\n').slice(-15).join('\n')}`);
   const what = lane ? `promote ${lane.id}` : from ? `promote ${from}` : 'promote';
-  if (p.config.check && !exact) {
+  if (runCheck && !exact) {
     const { done, env } = checkTurn(p, what, who);
-    let c; try { c = spawnSync('sh', ['-c', p.config.check], { cwd: p.y, env: { ...process.env, XYZ_HOME: p.home, XYZ_VERSION: version, XYZ_Y: p.y, ...env }, encoding: 'utf8', maxBuffer: 64 << 20 }); } finally { done(); }
+    let c; try { c = spawnSync('sh', ['-c', activeCheck], { cwd: p.y, env: { ...process.env, XYZ_HOME: p.home, XYZ_VERSION: version, XYZ_Y: p.y, ...changedEnv, ...env }, encoding: 'utf8', maxBuffer: 64 << 20 }); } finally { done(); }
     if (c.status !== 0) throw fail(c, '');
   }
   // build the version outside the lock (snapshots and blobs never change); its own tmp folder per process
@@ -81,11 +105,11 @@ export function promote(p, { who = 'agent', saved = false, from = null, lane = n
     for (const d of p.config.deps ?? []) if (existsSync(join(p.y, d))) cpSync(join(p.y, d), join(tmp, d), { recursive: true, verbatimSymlinks: true });
     writeAtomic(join(tmp, '.xyz-version'), JSON.stringify({ version, at: Date.now(), from: p.y }) + '\n');
     writeAtomic(join(tmp, '.xyz'), p.home + '\n'); // scripts find the project (and Z) as they would in Y
-    if (p.config.check && exact) {
+    if (runCheck && exact) {
       // inside the copy, `xyz status` answers for the copy: is it still exactly the saved state?
       const turn = checkTurn(p, what, who), done = turn.done;
-      const env = { ...process.env, XYZ_HOME: p.home, XYZ_CHECK_COPY: '1', XYZ_VERSION: version, XYZ_Y: p.y, ...turn.env }; // the check runs in this promote's turn
-      let c; try { c = spawnSync('sh', ['-c', p.config.check], { cwd: tmp, env, encoding: 'utf8', maxBuffer: 64 << 20 }); } finally { done(); }
+      const env = { ...process.env, XYZ_HOME: p.home, XYZ_CHECK_COPY: '1', XYZ_VERSION: version, XYZ_Y: p.y, ...changedEnv, ...turn.env }; // the check runs in this promote's turn
+      let c; try { c = spawnSync('sh', ['-c', activeCheck], { cwd: tmp, env, encoding: 'utf8', maxBuffer: 64 << 20 }); } finally { done(); }
       if (c.status !== 0) { rmSync(tmp, { recursive: true, force: true }); throw fail(c, lane ? ` on ${lane.id}'s copy` : ' on the saved copy'); }
     }
   }
@@ -96,7 +120,7 @@ export function promote(p, { who = 'agent', saved = false, from = null, lane = n
     switchTo(p, version);
     const rs = restart(p);
     const what = laneInfo ? `lane ${laneInfo.lane.id} (${laneInfo.lane.who}, "${laneInfo.lane.why}": ${laneInfo.touched.length} file${laneInfo.touched.length === 1 ? '' : 's'}) on top of ${baseLabel}` : from ? `${from}'s state` : exact ? 'what was kept' : 'Y';
-    const r = receipt(p, who, 'promote', laneInfo ? `Made v${n} live from ${laneInfo.lane.id}` : `Made v${n} live`, `Promoted ${what} to X as v${n}${was}; ${rs.text}${laneInfo ? `. Y doesn't have it until ${laneInfo.lane.id} lands` : ''}`, version, before);
+    const r = receipt(p, who, 'promote', laneInfo ? `Made v${n} live from ${laneInfo.lane.id}` : `Made v${n} live`, `Promoted ${what} to X as v${n}${was}; ${rs.text}${checkNote}${laneInfo ? `. Y doesn't have it until ${laneInfo.lane.id} lands` : ''}`, version, before);
     if (laneInfo) LANE.markLaneLive(p, laneInfo.lane.id, { version, receipt: r.id, at: r.at });
     appendFileSync(join(p.x, 'history.jsonl'), JSON.stringify({ at: r.at, kind: 'promote', version, before, receipt: r.id }) + '\n');
     return { ...r, label: `v${n}`, restartFailed: !rs.ok };
@@ -134,5 +158,5 @@ export function rollback(p, { who = 'agent' } = {}) {
 export function promoteCli({ p, who, out, rest = [], flags = {}, lane = null }) {
   const arg = rest[0] ?? null;
   if (!lane && arg && /^L\d+$/i.test(arg)) lane = LANE.getLane(p, arg.toUpperCase());
-  const r = promote(p, { who, saved: !!flags.saved, from: lane ? null : arg, lane, force: !!flags.yes }); out(r, `Live now: ${r.label}\n  ${r.why}\n  Go back with: xyz rollback`); if (r.restartFailed) { console.error('xyz: the restart failed; see the receipt above'); process.exitCode = 1; } }
+  const r = promote(p, { who, saved: !!flags.saved, from: lane ? null : arg, lane, force: !!flags.yes, skipCheck: !!(flags['no-check'] || flags['skip-check']), checkCmd: typeof flags.check === 'string' ? flags.check : null }); out(r, `Live now: ${r.label}\n  ${r.why}\n  Go back with: xyz rollback`); if (r.restartFailed) { console.error('xyz: the restart failed; see the receipt above'); process.exitCode = 1; } }
 export function rollbackCli({ p, who, out }) { const r = rollback(p, { who }); out(r, `Live now: ${r.label}\n  ${r.why}`); if (r.restartFailed) { console.error('xyz: the restart failed; see the receipt above'); process.exitCode = 1; } }

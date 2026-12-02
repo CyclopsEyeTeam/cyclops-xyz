@@ -1,20 +1,20 @@
 #!/usr/bin/env node
 // xyz — keep local work as X (live), Y (source) and Z (memory). Run `xyz help`.
 import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { resolve, relative } from 'node:path';
 import { resolveProject, adopt, newProject, allHomes, readConfig } from '../src/project.mjs';
 import { save } from '../src/save.mjs';
 import { listReceipts, getReceipt, markdown } from '../src/receipts.mjs';
 import { projectView, projectInfo, listView, listInfo } from '../src/view.mjs';
 
-const COMMANDS = ['create', 'extract', 'changed', 'touch', 'arrive', 'map', 'lane', 'lanes', 'land', 'drop', 'new', 'adopt', 'convert', 'save', 'status', 'receipts', 'show', 'undo', 'try', 'test', 'promote', 'rollback', 'list', 'watch', 'help'];
+const COMMANDS = ['create', 'extract', 'changed', 'diff', 'touch', 'arrive', 'map', 'lane', 'lanes', 'land', 'drop', 'new', 'adopt', 'convert', 'save', 'status', 'receipts', 'show', 'undo', 'try', 'test', 'promote', 'rollback', 'list', 'watch', 'help'];
 const HELP = `xyz — keep your work as X (live), Y (source) and Z (memory)
 
   xyz                      everything about the project you're in (or the list, if you're not in one)
   xyz <project>            everything about one project: xyz my-app · xyz --my-app · xyz app · xyz cyclops cli (words are fine)
   xyz arrive               the short arrival brief for an agent (map, notes, what is moving)   (--hook: silent outside projects)
   xyz map [project]        refresh and show the project's map, Z/MAP.md (the auto-saver keeps it fresh)
-  xyz lane "why"           your own numbered copy of Y (L1, L2…) so agents never mix their work
+  xyz lane "why"           your own numbered copy of Y (L1, L2…) so agents never mix their work  (--live: copy live X)
   xyz land ["why"]         inside a lane: merge it into Y in order, one receipt with only your files  (--keep)
   xyz lanes                the open lanes: who, what for, how much changed   (--all for closed ones too)
   xyz drop [L2] --yes      close a lane without landing (its last state stays in Z)
@@ -25,17 +25,19 @@ const HELP = `xyz — keep your work as X (live), Y (source) and Z (memory)
                            --single: one folder made here that is X (live), with Y/ and Z/ inside it
   xyz adopt <folder>       bring a folder in where it is; it becomes Y
   xyz convert <folder>     bring a git folder in, keeping its story    (--dry-run to only look · --all [folder] · --include-online)
-  xyz save "why"           keep how Y is now, with a receipt saying why   (--learned "<tip>" adds a line to the map)
+  xyz save "why"           keep how Y is now, with a receipt saying why   (--only a,b: just those files · --learned "<tip>" adds to the map)
   xyz receipts [n]         the latest receipts
   xyz show <receipt>       one receipt in full                         e.g. xyz show r-0042
+  xyz diff [target] [file] unified line diff (unsaved Y, a lane, r-0042, or --live vs live X)
   xyz undo <receipt>       reverse just that change, keep everything after it   (--yes, --skip-changed)
   xyz try "<command>"      run a command on a copy of Y in RAM, then clean up  e.g. xyz try "node --test"
   xyz test [files]         run the project's tests side by side; files unchanged since they passed count from the buffer
-                           (--full, --bail, --jobs N, --log FILE; set up in xyz.json "tests", see xyz help test)
+                           (--changed: only tests affected by changed files · --full, --bail, --jobs N, --log FILE; see xyz help test)
                            (--remote: on another machine over SSH or a Boat, set in xyz.json tests.remote · --local: never remote)
   xyz promote              check Y, then make it the live version in X
                            (--saved: only what's kept, checked on that copy · xyz promote r-0042: that receipt's state
-                            · xyz promote L7, or xyz promote inside a lane: what's live + only that lane's work)
+                            · xyz promote L7, or xyz promote inside a lane: what's live + only that lane's work
+                            · --check="<cmd>": run a targeted check · --no-check: skip the full check)
                            One check runs at a time per project; the others wait their turn and say who they wait for.
   xyz rollback             go back to the previous live version
   xyz changed              every unsaved file in Y and who last edited it
@@ -46,13 +48,13 @@ Everywhere: --json for tools, --yes to never be asked, --who <name> to sign rece
 
 // ---- arguments ----
 const argv = process.argv.slice(2), flags = {}, pos = [];
-const VALUE_FLAGS = new Set(['who', 'at', 'learned', 'to', 'jobs', 'log', 'max-age-hours']);
+const VALUE_FLAGS = new Set(['who', 'at', 'learned', 'to', 'jobs', 'log', 'max-age-hours', 'only', 'check']);
 for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
   if (a.startsWith('--') && a.length > 2) { const [k, v] = a.slice(2).split(/=(.*)/s); if (v !== undefined) flags[k] = v; else if (VALUE_FLAGS.has(k)) flags[k] = argv[++i]; else flags[k] = true; }
   else pos.push(a);
 }
-const KNOWN = new Set(['to', 'with-live', 'saved', 'wait', 'keep', 'learned', 'hook', 'json', 'yes', 'who', 'at', 'all', 'dry-run', 'include-online', 'skip-changed', 'help', 'full', 'bail', 'jobs', 'log', 'max-age-hours', 'no-wait', 'remote', 'local', 'single']);
+const KNOWN = new Set(['to', 'with-live', 'saved', 'wait', 'keep', 'learned', 'hook', 'json', 'yes', 'who', 'at', 'all', 'dry-run', 'include-online', 'skip-changed', 'help', 'full', 'bail', 'jobs', 'log', 'max-age-hours', 'no-wait', 'remote', 'local', 'single', 'no-check', 'skip-check', 'live', 'only', 'check', 'changed']);
 const who = () => flags.who || process.env.XYZ_WHO || (process.stdin.isTTY ? 'owner' : 'agent');
 const out = (obj, text) => console.log(flags.json ? JSON.stringify(obj, null, 2) : text);
 const fail = msg => { console.error(`xyz: ${msg}`); process.exit(1); };
@@ -87,10 +89,13 @@ async function main() {
   if (!cmd && loose.length === 1) { cmd = loose[0]; delete flags[loose[0]]; }
   if (flags.help) cmd = 'help';
 
-  if (['save', 'promote', 'rollback', 'undo', 'try', 'receipts', 'show'].includes(cmd)) {
+  if (['save', 'promote', 'rollback', 'undo', 'try', 'receipts', 'show', 'diff'].includes(cmd)) {
     const { laneHere, checkpoint } = await import('../src/lane.mjs');
     const L = laneHere();
     if (L && L.lane.status !== 'open' && ['save', 'promote', 'rollback', 'undo', 'try'].includes(cmd)) fail(`lane ${L.lane.id} is already ${L.lane.status}${L.lane.receipt ? ` (${L.lane.receipt})` : ''}; this folder was only left because a shell was in it. Work in Y: cd ${L.p.y}`);
+    if (L && cmd === 'diff') {
+      const { diffCli } = await import('../src/diff.mjs'); return diffCli({ p: L.p, rest, flags, out, fail, inLane: L });
+    }
     if (L && cmd === 'save') {
       const why = rest.join(' ').trim(), n = checkpoint(L.p, L.lane, why || null);
       return out({ lane: L.lane.id, changed: n }, `Kept lane ${L.lane.id} in Z: ${n} file${n === 1 ? '' : 's'} changed from where it started.\n  When it's done: xyz land`);
@@ -130,7 +135,8 @@ async function main() {
         const p = resolveProject(null, dir); if (!p) return;
         const abs = resolve(realpathSync(dir), relative(dir, resolve(ev.cwd ?? '.', file)));
         if (!abs.startsWith(p.y + '/')) return; // lanes and other folders keep their own record
-        recordTouch(p.z, abs.slice(p.y.length + 1), process.env.XYZ_WHO || (ev.session_id ? `claude-${String(ev.session_id).slice(0, 4)}` : 'claude'));
+        const agent = flags.who || 'claude'; // --who names the agent whose hook this is (e.g. qoder); each session gets its own suffix
+        recordTouch(p.z, abs.slice(p.y.length + 1), process.env.XYZ_WHO || (ev.session_id ? `${agent}-${String(ev.session_id).slice(0, 4)}` : agent));
       } catch {}
       return;
     }
@@ -161,16 +167,20 @@ async function main() {
       return out({ name: p.name, home: p.home }, `${p.name} is in XYZ now, right where it was.\n  Y: ${p.y}\n  See it all: xyz ${p.name}`);
     }
     case 'convert': { const { convertCli } = await import('../src/convert.mjs'); return convertCli({ rest, flags, who: who(), out, fail }); }
+    case 'diff': { const { diffCli } = await import('../src/diff.mjs'); return diffCli({ p: here(null), rest, flags, out, fail }); }
     case 'save': {
       const p = here(null), why = rest.join(' ').trim();
       if (!why) fail('say why in a few words: xyz save "fixed the drawing crash"');
+      const only = typeof flags.only === 'string'
+        ? flags.only.split(',').map(s => s.trim()).filter(Boolean).map(f => f.startsWith('/') ? relative(p.y, resolve(f)) : f.replace(/^\.\//, ''))
+        : null;
       let r;
       let learned = '';
       if (flags.learned) {
         try { const { learn } = await import('../src/map.mjs'); learn(p, flags.learned, who()); learned = '\n  Learned note added to the map (Z/MAP.md).'; }
         catch (e) { if (!['EACCES', 'EROFS', 'EPERM'].includes(e.code)) throw e; const { leavePending } = await import('../src/save.mjs'); leavePending(p, { why: '', who: who(), learned: flags.learned }); learned = '\n  Z is not writable from here: the learned note waits in Y for the auto-saver.'; }
       }
-      try { r = save(p, { why, who: who() }); }
+      try { r = save(p, { why, who: who(), only }); }
       catch (e) {
         if (!['EACCES', 'EROFS', 'EPERM'].includes(e.code)) throw e;
         const { leavePending } = await import('../src/save.mjs');
