@@ -2,3 +2,4 @@ node_modules/
 .xyz
 .xyz-pending*
 *.log
+__pycache__/
