@@ -63,7 +63,7 @@ svg#eye { width: 100vw !important; height: 100vh !important; display: block; bac
 
 def render_hero_life(tick, cols, rows=10):
     """Render one frame of the living ASCII night-sky & creatures for the right side of the hero banner."""
-    cols = max(16, min(110, int(cols)))
+    cols = max(16, min(240, int(cols)))
     grid = [[' '] * cols for _ in range(rows)]
     fg = [[None] * cols for _ in range(rows)]
 
@@ -78,7 +78,7 @@ def render_hero_life(tick, cols, rows=10):
             if ch != ' ':
                 put(x + i, y, ch, color)
 
-    # 1. Twinkling night stars (deterministic pseudo-random positions)
+    # 1. Twinkling night stars (scales smoothly with width)
     star_glyphs = ('·', '·', '⋆', '✧', '✦')
     star_cols = ('#2b4363', '#3e628c', '#6fd0f0', '#87deea', '#ffe6a0')
     for i in range(max(12, cols // 3)):
@@ -95,15 +95,19 @@ def render_hero_life(tick, cols, rows=10):
         orb_y = my + math.sin(tick * 0.14) * 1.0
         put(orb_x, orb_y, '✦' if (tick // 4) % 2 == 0 else '✧', '#87deea')
 
-    # 3. Drifting lantern jellyfish gliding along a gentle sine wave
-    jx = ((tick * 0.38) % (cols + 8)) - 4
-    jy = 3.2 + math.sin(tick * 0.16) * 1.4
-    tent = '╱│╲' if (tick // 3) % 2 == 0 else '╲│╱'
-    put_str(jx, jy - 1, '╭◉╮', '#87deea')
-    put_str(jx, jy,     '╰┬╯', '#56bff5')
-    put_str(jx, jy + 1, tent,  '#4a8ef3')
+    # 3. Drifting lantern jellyfish (a second one joins on wide / fullscreen banners)
+    jellies = [(0.38, 0.0, 3.2, 1.4, '#87deea', '#56bff5', '#4a8ef3')]
+    if cols >= 78:
+        jellies.append((-0.28, cols * 0.52, 5.1, 1.1, '#ffe6a0', '#6fd0f0', '#5a74e8'))
+    for j_i, (spd, off, y0, amp, c1, c2, c3) in enumerate(jellies):
+        jx = ((tick * spd + off) % (cols + 8)) - 4
+        jy = y0 + math.sin(tick * 0.16 + j_i * 2.1) * amp
+        tent = '╱│╲' if ((tick + j_i * 2) // 3) % 2 == 0 else '╲│╱'
+        put_str(jx, jy - 1, '╭◉╮', c1)
+        put_str(jx, jy,     '╰┬╯', c2)
+        put_str(jx, jy + 1, tent,  c3)
 
-    # 4. Two fluttering fireflies / moths with fading spark trails
+    # 4. Fluttering fireflies / moths with fading spark trails
     for idx, (speed, y_base, amp, col_body) in enumerate((
         (0.65, 2.2, 1.3, '#ffe6a0'),
         (-0.48, 5.4, 1.1, '#6fd0f0'),
@@ -121,9 +125,9 @@ def render_hero_life(tick, cols, rows=10):
     for x in range(cols):
         wave = '~' if (x + tick // 2) % 7 == 0 else '─'
         put(x, by, wave, '#1c314d')
-    # Travelling light pips along the horizon wire
-    for p_i in range(max(2, cols // 24)):
-        px = (tick + p_i * (cols // max(2, cols // 24))) % cols
+    pip_count = max(2, cols // 24)
+    for p_i in range(pip_count):
+        px = (tick + p_i * (cols // pip_count)) % cols
         put(px, by, '▸', '#87deea')
         put((px - 1) % cols, by, '·', '#47a9f7')
     if cols >= 32:
@@ -405,18 +409,32 @@ class Manager(Gtk.Window):
         text.pack_start(tag, False, False, 0)
         hero.pack_start(text, False, False, 0)
 
-        # Living ASCII night-sky & creatures filling the right side of the hero banner
+        # Living ASCII night-sky & creatures filling whatever space remains on the right of the hero banner.
+        # PolicyType.EXTERNAL lets the window grow and shrink freely to any width without the label forcing a min width.
+        life_wrap = Gtk.ScrolledWindow()
+        life_wrap.set_policy(Gtk.PolicyType.EXTERNAL, Gtk.PolicyType.NEVER)
+        life_wrap.set_shadow_type(Gtk.ShadowType.NONE)
+        life_wrap.set_can_focus(False)
         life = Gtk.Label(xalign=1, yalign=0.5)
         life.set_can_focus(False)
-        life.set_ellipsize(Pango.EllipsizeMode.NONE)
-        hero.pack_end(life, True, True, 0)
-        state = {'tick': 0, 'cols': 48, 'focused': True, 'timer': None}
+        life_wrap.add(life)
+        hero.pack_end(life_wrap, True, True, 0)
+        state = {'tick': 0, 'cols': 0, 'focused': True, 'timer': None, 'char_w': 8.2}
 
-        def draw_life():
-            if state['cols'] < 18:
+        def measure_char_width():
+            try:
+                layout = life.create_pango_layout('MMMMMMMMMM')
+                layout.set_font_description(Pango.FontDescription('DejaVu Sans Mono 10'))
+                w, _ = layout.get_pixel_size()
+                if w > 0: state['char_w'] = w / 10.0
+            except Exception:
+                pass
+
+        def draw_life(advance=True):
+            if state['cols'] < 16:
                 life.set_markup('')
             else:
-                state['tick'] += 1
+                if advance: state['tick'] += 1
                 life.set_markup(render_hero_life(state['tick'], state['cols']))
             return True
 
@@ -426,16 +444,16 @@ class Manager(Gtk.Window):
             state['timer'] = GLib.timeout_add(ms, draw_life)
 
         def on_alloc(_w, rect):
-            avail = rect.width - 740  # eye (270) + banner (~430) + spacing/padding
-            new_cols = max(0, min(96, avail // 8))
-            if abs(new_cols - state['cols']) >= 4 or (new_cols < 18) != (state['cols'] < 18):
+            if state['char_w'] <= 0: measure_char_width()
+            new_cols = max(0, min(240, int((rect.width - 12) / max(6.0, state['char_w']))))
+            if new_cols != state['cols']:
                 state['cols'] = new_cols
-                draw_life()
+                draw_life(advance=False)
 
-        hero.connect('size-allocate', on_alloc)
+        life_wrap.connect('realize', lambda *_: measure_char_width())
+        life_wrap.connect('size-allocate', on_alloc)
         self.connect('focus-in-event', lambda *_: (state.update(focused=True), schedule(140), False)[2])
         self.connect('focus-out-event', lambda *_: (state.update(focused=False), schedule(500), False)[2])
-        draw_life()
         schedule(140)
         return hero
 
