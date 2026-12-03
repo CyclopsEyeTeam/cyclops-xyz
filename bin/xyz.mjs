@@ -2,12 +2,12 @@
 // xyz — keep local work as X (live), Y (source) and Z (memory). Run `xyz help`.
 import { readFileSync } from 'node:fs';
 import { resolve, relative } from 'node:path';
-import { resolveProject, adopt, newProject, allHomes, readConfig } from '../src/project.mjs';
+import { resolveProject, adopt, newProject, allHomes, readConfig, openProject } from '../src/project.mjs';
 import { save } from '../src/save.mjs';
 import { listReceipts, getReceipt, markdown } from '../src/receipts.mjs';
 import { projectView, projectInfo, listView, listInfo } from '../src/view.mjs';
 
-const COMMANDS = ['create', 'extract', 'changed', 'diff', 'touch', 'arrive', 'map', 'lane', 'lanes', 'land', 'drop', 'new', 'adopt', 'convert', 'save', 'status', 'receipts', 'show', 'undo', 'try', 'test', 'promote', 'rollback', 'list', 'watch', 'help'];
+const COMMANDS = ['create', 'extract', 'changed', 'diff', 'touch', 'arrive', 'map', 'lane', 'lanes', 'land', 'drop', 'new', 'adopt', 'convert', 'save', 'status', 'receipts', 'show', 'undo', 'try', 'test', 'promote', 'rollback', 'prune', 'list', 'watch', 'help'];
 const HELP = `xyz — keep your work as X (live), Y (source) and Z (memory)
 
   xyz                      everything about the project you're in (or the list, if you're not in one)
@@ -40,6 +40,7 @@ const HELP = `xyz — keep your work as X (live), Y (source) and Z (memory)
                             · --check="<cmd>": run a targeted check · --no-check: skip the full check)
                            One check runs at a time per project; the others wait their turn and say who they wait for.
   xyz rollback             go back to the previous live version
+  xyz prune [project]      remove old live versions in X/versions/, keeping latest + 2 behind (--all, --keep=3, --dry-run)
   xyz changed              every unsaved file in Y and who last edited it
   xyz watch                save every project that changed (the auto-saver runs this every 15 min)
   xyz help                 this
@@ -209,6 +210,13 @@ async function main() {
         const { listLanes } = await import('../src/lane.mjs'); const p = here(null), open = listLanes(p);
         if (open.length) console.error(`xyz: note — ${open.length} lane${open.length === 1 ? ' is' : 's are'} still open (${open.map(l => l.id).join(', ')}); their work isn't in Y yet. Use --saved to promote only what's kept.`);
       } const L = await import('../src/live.mjs'); return L[`${cmd}Cli`]({ p: here(null), rest, flags, who: who(), out, fail }); }
+    case 'prune': {
+      const { pruneCli } = await import('../src/live.mjs');
+      const projects = flags.all
+        ? allHomes().map(h => { try { return openProject(h); } catch { return null; } }).filter(Boolean)
+        : [here(named(rest))];
+      return pruneCli({ projects, flags, out });
+    }
     case 'watch': { const { watchOnce } = await import('../src/watch.mjs'); const rs = watchOnce({ who: flags.who || 'xyz-watch' }); return out(rs, rs.map(r => `${r.project}: ${r.error ? `⚠ ${r.error}` : r.receipt ? `kept ${r.receipt.id} (${r.receipt.title})` : 'no change'}`).join('\n') || 'No projects yet.'); }
     default: {
       // a project by name, in as many words as you like: xyz cyclops cli → CyclopsCLI

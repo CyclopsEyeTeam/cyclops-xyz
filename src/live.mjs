@@ -1,5 +1,5 @@
 // X, the live app: promote a checked snapshot of Y into X/versions/<id>, switch X/current in one step, roll back.
-import { mkdirSync, existsSync, readlinkSync, symlinkSync, renameSync, readFileSync, appendFileSync, cpSync, rmSync } from 'node:fs';
+import { mkdirSync, existsSync, readlinkSync, symlinkSync, renameSync, readFileSync, appendFileSync, cpSync, rmSync, readdirSync, lstatSync } from 'node:fs';
 import { join, basename, dirname } from 'node:path';
 import { spawnSync, execFileSync } from 'node:child_process';
 import { withLock } from './lock.mjs';
@@ -155,8 +155,68 @@ export function rollback(p, { who = 'agent' } = {}) {
   });
 }
 
+function dirBytes(root) {
+  let total = 0;
+  try {
+    const st = lstatSync(root);
+    if (!st.isDirectory()) return st.size;
+    for (const name of readdirSync(root)) total += dirBytes(join(root, name));
+  } catch {}
+  return total;
+}
+
+/** Remove old materialized folders in X/versions/, keeping the live version plus (keep - 1) behind it.
+ *  Memory in Z (receipts, snapshots, store) is untouched so any older version can still be rebuilt. */
+export function pruneVersions(p, { keep = 3, dryRun = false } = {}) {
+  const nKeep = Math.max(1, Number(keep) || 3);
+  const vdir = join(p.x, 'versions');
+  if (!existsSync(vdir)) return { name: p.name, kept: [], removed: [], freedBytes: 0, dryRun };
+  return withLock(p.z, () => {
+    const entries = readdirSync(vdir).filter(n => !n.endsWith('.tmp'));
+    const present = new Set(entries);
+    const cur = current(p);
+    const keepList = [];
+    const addKeep = v => { if (v && present.has(v) && !keepList.includes(v) && keepList.length < nKeep) keepList.push(v); };
+    addKeep(cur);
+    for (const h of [...history(p)].reverse()) {
+      addKeep(h.version);
+      addKeep(h.before);
+      if (keepList.length >= nKeep) break;
+    }
+    if (keepList.length < nKeep) {
+      const byMtime = entries
+        .filter(v => !keepList.includes(v))
+        .map(v => { try { return [v, lstatSync(join(vdir, v)).mtimeMs]; } catch { return [v, 0]; } })
+        .sort((a, b) => b[1] - a[1]);
+      for (const [v] of byMtime) addKeep(v);
+    }
+    const keepSet = new Set(keepList);
+    const toRemove = entries.filter(v => !keepSet.has(v));
+    let freedBytes = 0;
+    for (const v of toRemove) {
+      const target = join(vdir, v);
+      freedBytes += dirBytes(target);
+      if (!dryRun) rmSync(target, { recursive: true, force: true });
+    }
+    return { name: p.name, kept: keepList, removed: toRemove, freedBytes, dryRun };
+  });
+}
+
 export function promoteCli({ p, who, out, rest = [], flags = {}, lane = null }) {
   const arg = rest[0] ?? null;
   if (!lane && arg && /^L\d+$/i.test(arg)) lane = LANE.getLane(p, arg.toUpperCase());
   const r = promote(p, { who, saved: !!flags.saved, from: lane ? null : arg, lane, force: !!flags.yes, skipCheck: !!(flags['no-check'] || flags['skip-check']), checkCmd: typeof flags.check === 'string' ? flags.check : null }); out(r, `Live now: ${r.label}\n  ${r.why}\n  Go back with: xyz rollback`); if (r.restartFailed) { console.error('xyz: the restart failed; see the receipt above'); process.exitCode = 1; } }
 export function rollbackCli({ p, who, out }) { const r = rollback(p, { who }); out(r, `Live now: ${r.label}\n  ${r.why}`); if (r.restartFailed) { console.error('xyz: the restart failed; see the receipt above'); process.exitCode = 1; } }
+export function pruneCli({ projects, flags, out }) {
+  const keep = flags.keep === true || flags.keep == null ? 3 : Math.max(1, Number(flags.keep) || 3);
+  const dryRun = !!flags['dry-run'];
+  const results = projects.map(p => pruneVersions(p, { keep, dryRun }));
+  const totalRemoved = results.reduce((a, r) => a + r.removed.length, 0);
+  const totalFreed = results.reduce((a, r) => a + r.freedBytes, 0);
+  const mb = totalFreed >= 1e9 ? `${(totalFreed / 1e9).toFixed(1)} GB` : `${(totalFreed / 1e6).toFixed(1)} MB`;
+  const lines = results.filter(r => r.removed.length).map(r => `  ${r.name}: ${dryRun ? 'would remove' : 'removed'} ${r.removed.length} old version${r.removed.length === 1 ? '' : 's'} (kept ${r.kept.length}, ${(r.freedBytes / 1e6).toFixed(1)} MB)`);
+  const summary = totalRemoved
+    ? `${dryRun ? 'Would remove' : 'Removed'} ${totalRemoved} old live version${totalRemoved === 1 ? '' : 's'} (${mb} ${dryRun ? 'to free' : 'freed'}; keeping latest + ${Math.max(0, keep - 1)} behind).\n${lines.join('\n')}`
+    : `Nothing to clean up (already keeping at most ${keep} live versions per project).`;
+  return out({ keep, dryRun, totalRemoved, totalFreed, projects: results }, summary);
+}

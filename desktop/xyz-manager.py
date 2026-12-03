@@ -274,6 +274,10 @@ class Manager(Gtk.Window):
         usb.set_tooltip_text('Back up one or all projects as .zip archives to a USB drive or folder')
         usb.connect('clicked', lambda *_: self.backup_usb())
         hb.pack_end(usb)
+        clean = Gtk.Button(label='Clean versions')
+        clean.set_tooltip_text('Clear old live versions in X/versions/, keeping the latest + 2 behind (Z memory stays intact)')
+        clean.connect('clicked', lambda *_: self.clean_versions(clean))
+        hb.pack_end(clean)
         create = Gtk.Button(label='New project')
         create.set_tooltip_text(f'Start a new project in the library ({ROOT}): X, Y and Z side by side')
         create.connect('clicked', lambda *_: self.create())
@@ -665,6 +669,57 @@ class Manager(Gtk.Window):
 
         d.connect('response', on_response)
         d.show_all()
+
+    def clean_versions(self, button):
+        button.set_sensitive(False); button.set_label('Scanning…')
+        def scan_work():
+            try: preview = json.loads(xyz('prune', '--all', '--dry-run', '--json', timeout=120)); err = None
+            except Exception as e: preview, err = None, str(e)
+            GLib.idle_add(self.confirm_clean_versions, button, preview, err)
+        threading.Thread(target=scan_work, daemon=True).start()
+
+    def confirm_clean_versions(self, button, preview, err):
+        button.set_sensitive(True); button.set_label('Clean versions')
+        if err:
+            m = Gtk.MessageDialog(transient_for=self, message_type=Gtk.MessageType.ERROR, buttons=Gtk.ButtonsType.CLOSE, text="Couldn't scan old versions")
+            m.format_secondary_text(err); m.run(); m.destroy(); return
+        if not preview.get('totalRemoved'):
+            m = Gtk.MessageDialog(transient_for=self, message_type=Gtk.MessageType.INFO, buttons=Gtk.ButtonsType.CLOSE, text='Already clean')
+            m.format_secondary_text('Every project is already keeping at most the latest live version + 2 versions behind.')
+            m.run(); m.destroy(); return
+        affected = [p for p in preview.get('projects', []) if p.get('removed')]
+        affected.sort(key=lambda p: -p.get('freedBytes', 0))
+        details = [f"• {p['name']}: {len(p['removed'])} old version(s) ({human_bytes(p['freedBytes'])})" for p in affected[:10]]
+        if len(affected) > 10: details.append(f"…and {len(affected) - 10} more project(s)")
+        m = Gtk.MessageDialog(transient_for=self, message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.NONE,
+                              text=f"Clean {preview['totalRemoved']} old live version(s) ({human_bytes(preview['totalFreed'])})?")
+        m.format_secondary_text(
+            "Keeps the current live version + 2 versions behind (3 total) per project.\n"
+            "Full history stays safe in Memory (Z), so older versions can still be rebuilt anytime.\n\n"
+            + '\n'.join(details)
+        )
+        m.add_button('Cancel', Gtk.ResponseType.CANCEL)
+        m.add_button('Clean up', Gtk.ResponseType.OK)
+        ok = m.run() == Gtk.ResponseType.OK
+        m.destroy()
+        if not ok: return
+        button.set_sensitive(False); button.set_label('Cleaning…')
+        def run_work():
+            try: res = json.loads(xyz('prune', '--all', '--json', timeout=300)); rerr = None
+            except Exception as e: res, rerr = None, str(e)
+            GLib.idle_add(self.cleaned_versions, button, res, rerr)
+        threading.Thread(target=run_work, daemon=True).start()
+
+    def cleaned_versions(self, button, res, err):
+        button.set_sensitive(True); button.set_label('Clean versions')
+        if err:
+            m = Gtk.MessageDialog(transient_for=self, message_type=Gtk.MessageType.ERROR, buttons=Gtk.ButtonsType.CLOSE, text='Cleanup failed')
+            m.format_secondary_text(err); m.run(); m.destroy(); return
+        msg = f"Removed {res['totalRemoved']} old live version(s) · freed {human_bytes(res['totalFreed'])}"
+        self.status.set_text(msg)
+        m = Gtk.MessageDialog(transient_for=self, message_type=Gtk.MessageType.INFO, buttons=Gtk.ButtonsType.CLOSE, text='Old versions cleared')
+        m.format_secondary_text(msg + '\nKept the latest live version + 2 behind for every project.')
+        m.run(); m.destroy()
 
 
 if __name__ == '__main__':

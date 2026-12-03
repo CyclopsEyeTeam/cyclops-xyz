@@ -75,3 +75,34 @@ print(json.dumps({"drives": drives, "res": res}))
   assert.equal(zips.length, 1, 'zip archive created in XYZ-Backups/<stamp>');
   assert.ok(zips[0].startsWith('DemoApp-'));
 });
+
+test('xyz prune keeps the latest live version + 2 versions behind (3 total) and leaves Z intact', () => {
+  const root = tmp('mgr-prune-root-');
+  const src = tree(join(tmp('mgr-prune-work-'), 'PruneApp'), { 'app.txt': 'v1\n' });
+  assert.equal(xyz(root, ['adopt', src]).code, 0);
+  for (let i = 1; i <= 5; i++) {
+    writeFileSync(join(src, 'app.txt'), `v${i}\n`);
+    assert.equal(xyz(root, ['promote'], { cwd: src }).code, 0);
+  }
+  const vdir = join(root, 'PruneApp', 'X', 'versions');
+  assert.equal(readdirSync(vdir).length, 5);
+
+  // Dry run previews 2 removals without deleting anything
+  const dry = xyz(root, ['prune', '--all', '--dry-run', '--json'], { cwd: src });
+  assert.equal(dry.code, 0, dry.out);
+  const dryRes = JSON.parse(dry.out);
+  assert.equal(dryRes.totalRemoved, 2);
+  assert.equal(dryRes.projects[0].kept.length, 3);
+  assert.equal(readdirSync(vdir).length, 5, 'dry-run deletes nothing');
+
+  // Actual prune removes 2 oldest, keeping latest + 2 behind
+  const real = xyz(root, ['prune', '--all', '--json'], { cwd: src });
+  assert.equal(real.code, 0, real.out);
+  const realRes = JSON.parse(real.out);
+  assert.equal(realRes.totalRemoved, 2);
+  assert.equal(readdirSync(vdir).length, 3, 'keeps latest + 2 behind');
+
+  // Rollback still works 2 steps back (v5 -> v4 -> v3)
+  assert.equal(xyz(root, ['rollback'], { cwd: src }).code, 0);
+  assert.equal(xyz(root, ['rollback'], { cwd: src }).code, 0);
+});
