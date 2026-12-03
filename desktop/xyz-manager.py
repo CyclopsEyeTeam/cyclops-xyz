@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
-"""XYZ Manager: every project kept with XYZ on one screen, with buttons for its folders and a one-click extract.
-
-It only reads (`xyz list --json`) and runs `xyz extract`; it never saves, promotes or changes a project.
-"""
+"""XYZ Manager: every project kept with XYZ on one screen, with buttons for its folders, one-click extract, USB backup, and list management."""
 import json, os, shutil, subprocess, threading, time
 from pathlib import Path
 
@@ -105,6 +102,127 @@ def open_terminal(path):
     return False
 
 
+def human_bytes(n):
+    if n >= 1e9: return f'{n / 1e9:.1f} GB'
+    if n >= 1e6: return f'{n / 1e6:.1f} MB'
+    return f'{max(1, round(n / 1e3))} KB'
+
+
+def find_root_entry(p, root=None):
+    """Find the direct child entry in ROOT (symlink or directory) for project p."""
+    root = Path(root or ROOT).resolve()
+    home = p.get('home')
+    if home:
+        hp = Path(home)
+        if hp.parent.resolve() == root and (hp.exists() or hp.is_symlink()):
+            return hp
+    cand = root / p['name']
+    if cand.exists() or cand.is_symlink():
+        return cand
+    if home and root.is_dir():
+        target = str(Path(home).resolve())
+        for child in root.iterdir():
+            if child.name.startswith('.'): continue
+            try:
+                if str(child.resolve()) == target:
+                    return child
+            except OSError:
+                pass
+    return None
+
+
+def remove_from_list(p, root=None):
+    """Safely remove a project from the XYZ root list without deleting user data.
+    Symlinks are unlinked (leaving the real project folder untouched).
+    Real folders under ROOT are moved into ROOT/.removed/<name>-<timestamp> so they can be restored anytime.
+    """
+    root = Path(root or ROOT).resolve()
+    entry = find_root_entry(p, root)
+    if entry is None:
+        raise RuntimeError(f"Could not find {p['name']} in {root}")
+    if entry.parent.resolve() != root:
+        raise RuntimeError(f"Refusing to touch {entry} outside {root}")
+    if entry.is_symlink():
+        target = os.readlink(entry)
+        entry.unlink()
+        return {'kind': 'unlink', 'entry': str(entry), 'target': target}
+    removed_dir = root / '.removed'
+    removed_dir.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime('%Y%m%d-%H%M%S')
+    dest = removed_dir / f'{entry.name}-{stamp}'
+    i = 1
+    while dest.exists():
+        i += 1
+        dest = removed_dir / f'{entry.name}-{stamp}-{i}'
+    shutil.move(str(entry), str(dest))
+    return {'kind': 'moved', 'entry': str(entry), 'moved_to': str(dest)}
+
+
+def list_usb_drives():
+    """Return mounted removable/USB drives as dicts: {label, mountpoint, size, free_bytes, model}."""
+    drives, seen = [], set()
+    def add_mount(mp, label=None, size='', model=''):
+        if not mp or mp in seen or mp in ('/', '/boot', '/boot/efi'): return
+        p = Path(mp)
+        if not p.is_dir() or not os.access(p, os.W_OK): return
+        seen.add(mp)
+        try: free = shutil.disk_usage(p).free
+        except OSError: free = 0
+        drives.append({'label': label or p.name or mp, 'mountpoint': mp, 'size': size or '', 'free_bytes': free, 'model': (model or '').strip()})
+
+    extra = os.environ.get('XYZ_USB_DIRS', '')
+    for d in [x for x in extra.split(':') if x]:
+        add_mount(d, label=Path(d).name)
+
+    try:
+        r = subprocess.run(['lsblk', '-J', '-o', 'NAME,MOUNTPOINT,MOUNTPOINTS,RM,TRAN,LABEL,SIZE,MODEL'],
+                           capture_output=True, text=True, timeout=10)
+        if r.returncode == 0:
+            data = json.loads(r.stdout or '{}')
+            def walk(devs, parent_rm=False, parent_tran='', parent_model=''):
+                for d in devs or []:
+                    rm = bool(d.get('rm')) or parent_rm
+                    tran = (d.get('tran') or parent_tran or '').lower()
+                    model = d.get('model') or parent_model or ''
+                    mps = []
+                    if d.get('mountpoint'): mps.append(d['mountpoint'])
+                    for m in (d.get('mountpoints') or []):
+                        if m and m not in mps: mps.append(m)
+                    if (tran == 'usb' or rm) and mps:
+                        for mp in mps:
+                            add_mount(mp, label=d.get('label') or Path(mp).name, size=d.get('size') or '', model=model)
+                    walk(d.get('children'), rm, tran, model)
+            walk(data.get('blockdevices'))
+    except Exception:
+        pass
+    return drives
+
+
+def backup_projects_to_dir(projects, dest_dir, with_live=False, on_progress=None, cancel_event=None):
+    """Extract each project into <dest_dir>/XYZ-Backups/<YYYY-MM-DD-HHMM>/ using `xyz extract`."""
+    stamp = time.strftime('%Y-%m-%d-%H%M%S')
+    out_dir = Path(dest_dir) / 'XYZ-Backups' / stamp
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ok, failed, total_bytes, cancelled = [], [], 0, False
+    total = len(projects)
+    for idx, p in enumerate(projects, 1):
+        if cancel_event and cancel_event.is_set():
+            cancelled = True
+            break
+        if on_progress: on_progress(idx, total, p['name'])
+        args = ['extract', p['name'], '--to', str(out_dir), '--json']
+        if with_live: args.append('--with-live')
+        try:
+            r = json.loads(xyz(*args, timeout=900))
+            ok.append(r)
+            total_bytes += int(r.get('size') or 0)
+        except Exception as e:
+            failed.append({'name': p['name'], 'error': str(e)})
+    try: os.sync()
+    except Exception: pass
+    return {'dir': str(out_dir), 'ok': ok, 'failed': failed, 'cancelled': cancelled, 'total_bytes': total_bytes}
+
+
 CSS = b"""
 window, .background, list, row, scrolledwindow, viewport { background-color: #090f19; color: #e2edf4; }
 headerbar { background: #0d1523; border-bottom: 1px solid #1d2b40; color: #e2edf4; }
@@ -119,6 +237,8 @@ button:hover { background: #16253b; border-color: #3b6a9a; }
 button:disabled { color: #4b5d73; background: #0c1421; }
 button.x-live { background: linear-gradient(180deg, #2a2112, #1b160c); border-color: #c9963c; color: #ffe6a0; }
 button.x-live:hover { border-color: #ffe6a0; }
+button.danger { color: #c9939b; border-color: #3a242b; }
+button.danger:hover { background: #2c171d; border-color: #a84854; color: #ffd6dc; }
 .project-card { padding: 12px 14px; }
 .project-name { font-size: 15px; font-weight: bold; }
 .dim { color: #9fb1c5; }
@@ -150,6 +270,10 @@ class Manager(Gtk.Window):
         exports.set_tooltip_text(f'Open {ROOT / "exports"} (where extracts go)')
         exports.connect('clicked', lambda *_: (ROOT / 'exports').mkdir(parents=True, exist_ok=True) or open_path(ROOT / 'exports'))
         hb.pack_end(exports)
+        usb = Gtk.Button(label='Backup to USB')
+        usb.set_tooltip_text('Back up one or all projects as .zip archives to a USB drive or folder')
+        usb.connect('clicked', lambda *_: self.backup_usb())
+        hb.pack_end(usb)
         create = Gtk.Button(label='New project')
         create.set_tooltip_text(f'Start a new project in the library ({ROOT}): X, Y and Z side by side')
         create.connect('clicked', lambda *_: self.create())
@@ -166,7 +290,7 @@ class Manager(Gtk.Window):
         self.listbox = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
         self.listbox.set_filter_func(self.matches)
         sw.add(self.listbox)
-        self.loading = False; self.loaded_at = 0
+        self.loading = False; self.loaded_at = 0; self.projects = []
         self.load()
         GLib.timeout_add_seconds(60, lambda: (self.load(), True)[1])
         self.connect('focus-in-event', lambda *_: (time.time() - self.loaded_at > 15 and self.load(), False)[1])
@@ -243,6 +367,7 @@ class Manager(Gtk.Window):
         if err:
             self.status.set_text(f'Could not read the projects: {err}'); return
         projects.sort(key=lambda p: -(p.get('active') or (p.get('last') or {}).get('at', 0)))
+        self.projects = [p for p in projects if not p.get('error')]
         for p in projects: self.listbox.add(self.card(p))
         self.listbox.show_all()
         GLib.idle_add(lambda: self.listbox.get_parent().get_parent().get_vadjustment().set_value(scroll) and False)
@@ -257,8 +382,15 @@ class Manager(Gtk.Window):
         row.add(outer)
 
         if p.get('error'):
+            top_err = Gtk.Box(spacing=8)
             title = Gtk.Label(label=p['name'], xalign=0); title.get_style_context().add_class('project-name')
-            outer.pack_start(title, False, False, 0)
+            top_err.pack_start(title, True, True, 0)
+            rm = Gtk.Button(label='Remove')
+            rm.get_style_context().add_class('danger')
+            rm.set_tooltip_text('Remove this entry from the XYZ list (never deletes your files)')
+            rm.connect('clicked', lambda *_: self.confirm_remove(p))
+            top_err.pack_end(rm, False, False, 0)
+            outer.pack_start(top_err, False, False, 0)
             outer.pack_start(Gtk.Label(label=f"⚠ {p['error']}", xalign=0), False, False, 0)
             return row
 
@@ -304,6 +436,11 @@ class Manager(Gtk.Window):
         tdir = terminal_dir(p)
         button('Terminal', f"Open a terminal in {tdir}", lambda b: self.terminal(tdir))
         button('Extract .zip', f"X, Y and Z in one .zip, to {ROOT / 'exports'}", lambda b: self.extract(p, b))
+        rm = Gtk.Button(label='Remove')
+        rm.get_style_context().add_class('danger')
+        rm.set_tooltip_text(f"Remove {p['name']} from the XYZ list (never deletes your files)")
+        rm.connect('clicked', lambda *_: self.confirm_remove(p))
+        buttons.pack_end(rm, False, False, 0)
         outer.pack_start(buttons, False, False, 2)
         return row
 
@@ -355,6 +492,179 @@ class Manager(Gtk.Window):
         d.add_button('Show in folder', 1); d.add_button('Close', 0)
         if d.run() == 1: open_path(Path(r['file']).parent)
         d.destroy()
+
+    def confirm_remove(self, p):
+        entry = find_root_entry(p)
+        if entry is None:
+            m = Gtk.MessageDialog(transient_for=self, message_type=Gtk.MessageType.ERROR, buttons=Gtk.ButtonsType.CLOSE, text=f"{p['name']} not found in {ROOT}")
+            m.run(); m.destroy(); return
+        is_link = entry.is_symlink()
+        detail = (
+            f"Only the link in {ROOT} will be removed.\nYour project folder at {os.readlink(entry)} stays untouched."
+            if is_link else
+            f"Its XYZ entry will be moved to {ROOT / '.removed'} (nothing is deleted; you can move it back anytime)."
+        )
+        m = Gtk.MessageDialog(transient_for=self, message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.NONE,
+                              text=f"Remove {p['name']} from the XYZ list?")
+        m.format_secondary_text(detail)
+        m.add_button('Cancel', Gtk.ResponseType.CANCEL)
+        m.add_button('Remove from list', Gtk.ResponseType.OK)
+        ok = m.run() == Gtk.ResponseType.OK
+        m.destroy()
+        if not ok: return
+        try:
+            res = remove_from_list(p)
+        except Exception as e:
+            err = Gtk.MessageDialog(transient_for=self, message_type=Gtk.MessageType.ERROR, buttons=Gtk.ButtonsType.CLOSE, text=f"Couldn't remove {p['name']}")
+            err.format_secondary_text(str(e)); err.run(); err.destroy(); return
+        self.load()
+        note = f"Removed link {res['entry']}" if res['kind'] == 'unlink' else f"Moved to {res['moved_to']}"
+        self.status.set_text(f"Removed {p['name']} from list · {note}")
+
+    def backup_usb(self):
+        if not self.projects:
+            m = Gtk.MessageDialog(transient_for=self, message_type=Gtk.MessageType.INFO, buttons=Gtk.ButtonsType.CLOSE, text='No projects to back up')
+            m.run(); m.destroy(); return
+
+        d = Gtk.Dialog(title='Backup to USB', transient_for=self, modal=True)
+        d.set_default_size(520, -1)
+        cancel_btn = d.add_button('Close', Gtk.ResponseType.CANCEL)
+        start_btn = d.add_button('Start backup', Gtk.ResponseType.OK)
+        area = d.get_content_area(); area.set_spacing(10); area.set_border_width(14)
+
+        area.add(Gtk.Label(label='Choose a mounted USB drive (or any backup folder):', xalign=0))
+        dest_row = Gtk.Box(spacing=6)
+        drive_combo = Gtk.ComboBoxText()
+        dest_row.pack_start(drive_combo, True, True, 0)
+        refresh_btn = Gtk.Button(label='Refresh')
+        browse_btn = Gtk.Button(label='Choose folder…')
+        dest_row.pack_start(refresh_btn, False, False, 0)
+        dest_row.pack_start(browse_btn, False, False, 0)
+        area.add(dest_row)
+
+        drive_paths = []
+        custom_path = [None]
+
+        def populate_drives():
+            drive_combo.remove_all()
+            drive_paths.clear()
+            for drv in list_usb_drives():
+                label = f"{drv['label']}  ({drv['mountpoint']} · {human_bytes(drv['free_bytes'])} free)"
+                drive_combo.append_text(label)
+                drive_paths.append(drv['mountpoint'])
+            if custom_path[0] and custom_path[0] not in drive_paths:
+                try: free = human_bytes(shutil.disk_usage(custom_path[0]).free)
+                except OSError: free = '?'
+                drive_combo.append_text(f"{Path(custom_path[0]).name}  ({custom_path[0]} · {free} free)")
+                drive_paths.append(custom_path[0])
+            if drive_paths:
+                drive_combo.set_active(len(drive_paths) - 1 if custom_path[0] else 0)
+                start_btn.set_sensitive(True)
+            else:
+                drive_combo.append_text('No USB drive detected — plug one in and click Refresh, or Choose folder…')
+                drive_combo.set_active(0)
+                start_btn.set_sensitive(False)
+
+        def on_browse(_btn):
+            fc = Gtk.FileChooserDialog(title='Choose backup folder or USB drive', transient_for=d,
+                                       action=Gtk.FileChooserAction.SELECT_FOLDER)
+            fc.add_button('Cancel', Gtk.ResponseType.CANCEL)
+            fc.add_button('Select', Gtk.ResponseType.OK)
+            media = Path('/media') / os.environ.get('USER', '')
+            if media.is_dir(): fc.set_current_folder(str(media))
+            if fc.run() == Gtk.ResponseType.OK:
+                custom_path[0] = fc.get_filename()
+                populate_drives()
+            fc.destroy()
+
+        refresh_btn.connect('clicked', lambda *_: populate_drives())
+        browse_btn.connect('clicked', on_browse)
+        populate_drives()
+
+        all_radio = Gtk.RadioButton.new_with_label(None, f'All projects ({len(self.projects)})')
+        one_radio = Gtk.RadioButton.new_with_label_from_widget(all_radio, 'One project:')
+        one_row = Gtk.Box(spacing=8)
+        one_row.pack_start(one_radio, False, False, 0)
+        proj_combo = Gtk.ComboBoxText()
+        for p in self.projects: proj_combo.append_text(p['name'])
+        proj_combo.set_active(0)
+        proj_combo.set_sensitive(False)
+        one_radio.connect('toggled', lambda r: proj_combo.set_sensitive(r.get_active()))
+        one_row.pack_start(proj_combo, True, True, 0)
+        area.add(all_radio)
+        area.add(one_row)
+
+        live_check = Gtk.CheckButton(label='Include live X versions (--with-live, larger & slower)')
+        area.add(live_check)
+
+        prog = Gtk.ProgressBar(show_text=True)
+        prog_label = Gtk.Label(xalign=0); prog_label.get_style_context().add_class('dim')
+        area.add(prog); area.add(prog_label)
+
+        running = [False]
+        cancel_ev = threading.Event()
+
+        def set_controls(enabled):
+            for w in (drive_combo, refresh_btn, browse_btn, all_radio, one_radio, live_check, start_btn):
+                w.set_sensitive(enabled)
+            proj_combo.set_sensitive(enabled and one_radio.get_active())
+
+        def on_response(_dlg, resp):
+            if resp == Gtk.ResponseType.OK and not running[0]:
+                idx = drive_combo.get_active()
+                if idx < 0 or idx >= len(drive_paths): return
+                dest = drive_paths[idx]
+                selected = self.projects if all_radio.get_active() else [self.projects[proj_combo.get_active()]]
+                with_live = live_check.get_active()
+                running[0] = True
+                cancel_ev.clear()
+                set_controls(False)
+                cancel_btn.set_label('Cancel backup')
+                prog.set_fraction(0.0); prog.set_text('Starting…')
+
+                def on_prog(i, total, name):
+                    def ui():
+                        prog.set_fraction((i - 1) / max(1, total))
+                        prog.set_text(f'{i} / {total}')
+                        prog_label.set_text(f'Backing up {name}…')
+                        return False
+                    GLib.idle_add(ui)
+
+                def finish(res, err):
+                    running[0] = False
+                    d.destroy()
+                    if err:
+                        em = Gtk.MessageDialog(transient_for=self, message_type=Gtk.MessageType.ERROR, buttons=Gtk.ButtonsType.CLOSE, text='USB backup failed')
+                        em.format_secondary_text(err); em.run(); em.destroy(); return
+                    title = 'USB backup cancelled' if res['cancelled'] else 'USB backup complete'
+                    lines = [f"{len(res['ok'])} project(s) backed up ({human_bytes(res['total_bytes'])})", f"Saved to: {res['dir']}"]
+                    if res['failed']:
+                        lines.append(f"{len(res['failed'])} failed: " + ', '.join(f"{x['name']} ({x['error']})" for x in res['failed'][:4]))
+                    lines.append('Disk synced — safe to eject once your file manager finishes.')
+                    sm = Gtk.MessageDialog(transient_for=self, message_type=Gtk.MessageType.INFO, buttons=Gtk.ButtonsType.NONE, text=title)
+                    sm.format_secondary_text('\n'.join(lines))
+                    sm.add_button('Open backup folder', 1); sm.add_button('Close', 0)
+                    if sm.run() == 1: open_path(res['dir'])
+                    sm.destroy()
+                    self.status.set_text(f"Backed up {len(res['ok'])} project(s) to {res['dir']}")
+
+                def work():
+                    try:
+                        res = backup_projects_to_dir(selected, dest, with_live=with_live, on_progress=on_prog, cancel_event=cancel_ev)
+                        GLib.idle_add(finish, res, None)
+                    except Exception as e:
+                        GLib.idle_add(finish, None, str(e))
+
+                threading.Thread(target=work, daemon=True).start()
+            else:
+                if running[0]:
+                    cancel_ev.set()
+                    prog_label.set_text('Cancelling after current project…')
+                else:
+                    d.destroy()
+
+        d.connect('response', on_response)
+        d.show_all()
 
 
 if __name__ == '__main__':
