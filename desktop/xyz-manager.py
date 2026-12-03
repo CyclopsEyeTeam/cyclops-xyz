@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """XYZ Manager: every project kept with XYZ on one screen, with buttons for its folders, one-click extract, USB backup, and list management."""
-import json, os, shutil, subprocess, threading, time
+import json, math, os, shutil, subprocess, threading, time
 from pathlib import Path
 
 import gi
@@ -51,14 +51,106 @@ EYE_PACE_JS = '''
 })();
 '''
 
-# hide the eye page's own title, captions and controls; keep only the eye, on the manager's night background
+# hide the eye page's own title, captions and controls; match the exact #090f19 hero background so there is never a box edge
 EYE_CSS = '''
-html, body { background: transparent !important; overflow: hidden !important; margin: 0 !important; }
-main { max-width: none !important; padding: 0 !important; margin: 0 !important; }
+html, body { background: #090f19 !important; overflow: hidden !important; margin: 0 !important; }
+main { max-width: none !important; padding: 0 !important; margin: 0 !important; background: #090f19 !important; }
 header, figcaption, .readout, nav, .seedControl, fieldset, footer { display: none !important; }
-figure, .stage { margin: 0 !important; padding: 0 !important; border: 0 !important; background: transparent !important; box-shadow: none !important; }
-svg#eye { width: 100vw !important; height: 100vh !important; display: block; }
+figure, .stage { margin: 0 !important; padding: 0 !important; border: 0 !important; border-radius: 0 !important; background: #090f19 !important; box-shadow: none !important; }
+svg#eye { width: 100vw !important; height: 100vh !important; display: block; background: #090f19 !important; }
 '''
+
+
+def render_hero_life(tick, cols, rows=10):
+    """Render one frame of the living ASCII night-sky & creatures for the right side of the hero banner."""
+    cols = max(16, min(110, int(cols)))
+    grid = [[' '] * cols for _ in range(rows)]
+    fg = [[None] * cols for _ in range(rows)]
+
+    def put(x, y, ch, color):
+        ix, iy = int(round(x)), int(round(y))
+        if 0 <= ix < cols and 0 <= iy < rows:
+            grid[iy][ix] = ch
+            fg[iy][ix] = color
+
+    def put_str(x, y, s, color):
+        for i, ch in enumerate(s):
+            if ch != ' ':
+                put(x + i, y, ch, color)
+
+    # 1. Twinkling night stars (deterministic pseudo-random positions)
+    star_glyphs = ('·', '·', '⋆', '✧', '✦')
+    star_cols = ('#2b4363', '#3e628c', '#6fd0f0', '#87deea', '#ffe6a0')
+    for i in range(max(12, cols // 3)):
+        sx = (i * 17 + 5) % cols
+        sy = (i * 7 + 1) % max(1, rows - 2)
+        phase = int((math.sin(tick * 0.22 + i * 1.37) + 1) * 2.49)
+        put(sx, sy, star_glyphs[phase], star_cols[phase])
+
+    # 2. Crescent moon & soft orbital spark on the upper right
+    if cols >= 26:
+        mx, my = cols - 6, 1
+        put_str(mx, my, '☾', '#ffe6a0')
+        orb_x = mx + 2 + math.cos(tick * 0.14) * 2.2
+        orb_y = my + math.sin(tick * 0.14) * 1.0
+        put(orb_x, orb_y, '✦' if (tick // 4) % 2 == 0 else '✧', '#87deea')
+
+    # 3. Drifting lantern jellyfish gliding along a gentle sine wave
+    jx = ((tick * 0.38) % (cols + 8)) - 4
+    jy = 3.2 + math.sin(tick * 0.16) * 1.4
+    tent = '╱│╲' if (tick // 3) % 2 == 0 else '╲│╱'
+    put_str(jx, jy - 1, '╭◉╮', '#87deea')
+    put_str(jx, jy,     '╰┬╯', '#56bff5')
+    put_str(jx, jy + 1, tent,  '#4a8ef3')
+
+    # 4. Two fluttering fireflies / moths with fading spark trails
+    for idx, (speed, y_base, amp, col_body) in enumerate((
+        (0.65, 2.2, 1.3, '#ffe6a0'),
+        (-0.48, 5.4, 1.1, '#6fd0f0'),
+    )):
+        fx = (tick * speed + idx * (cols * 0.55)) % cols
+        fy = y_base + math.sin(tick * 0.25 + idx * 2.4) * amp
+        wings = ('╲◉╱', '─◉─', '╱◉╲', '─◉─')[(tick + idx * 2) % 4]
+        step = -1 if speed > 0 else 1
+        put(fx + step * 3, fy + math.sin(tick * 0.25 + idx * 2.4 - 0.5) * 0.3, '·', '#2e4e73')
+        put(fx + step * 2, fy, '˙', '#4d82b0')
+        put_str(fx - 1, fy, wings, col_body)
+
+    # 5. Quiet glowing X ── Y ── Z signal ribbon along the bottom horizon
+    by = rows - 1
+    for x in range(cols):
+        wave = '~' if (x + tick // 2) % 7 == 0 else '─'
+        put(x, by, wave, '#1c314d')
+    # Travelling light pips along the horizon wire
+    for p_i in range(max(2, cols // 24)):
+        px = (tick + p_i * (cols // max(2, cols // 24))) % cols
+        put(px, by, '▸', '#87deea')
+        put((px - 1) % cols, by, '·', '#47a9f7')
+    if cols >= 32:
+        mid = cols // 2
+        put_str(mid - 11, by, '◈ X', '#ffe6a0')
+        put_str(mid - 2,  by, '◈ Y', '#87deea')
+        put_str(mid + 7,  by, '◈ Z', '#5a74e8')
+
+    # Build compact Pango markup (coalescing adjacent same-color spans)
+    out_lines = []
+    for r in range(rows):
+        parts = []
+        cur_col, buf = None, []
+        def flush():
+            if not buf: return
+            txt = GLib.markup_escape_text(''.join(buf))
+            parts.append(f'<span foreground="{cur_col}">{txt}</span>' if cur_col else txt)
+            buf.clear()
+        for c in range(cols):
+            ch, col = grid[r][c], fg[r][c]
+            if col != cur_col:
+                flush()
+                cur_col = col
+            buf.append(ch)
+        flush()
+        out_lines.append(''.join(parts))
+    return f'<span font_family="DejaVu Sans Mono" size="10000" line_height="1.05">' + '\n'.join(out_lines) + '</span>'
 
 
 def node():
@@ -227,7 +319,7 @@ CSS = b"""
 window, .background, list, row, scrolledwindow, viewport { background-color: #090f19; color: #e2edf4; }
 headerbar { background: #0d1523; border-bottom: 1px solid #1d2b40; color: #e2edf4; }
 headerbar entry { background: #101b2c; color: #e2edf4; border-color: #24364f; }
-.hero { background: linear-gradient(90deg, #0d1523, #090f19); border-bottom: 1px solid #1d2b40; padding: 6px 18px; }
+.hero { background: #090f19; border-bottom: 1px solid #1d2b40; padding: 6px 18px; }
 .hero-tag { color: #9fb1c5; font-family: monospace; font-size: 12px; }
 .statusline { color: #9fb1c5; font-family: monospace; font-size: 12px; padding: 6px 18px; }
 row { border-bottom: 1px solid #142033; }
@@ -312,6 +404,39 @@ class Manager(Gtk.Window):
         tag.get_style_context().add_class('hero-tag')
         text.pack_start(tag, False, False, 0)
         hero.pack_start(text, False, False, 0)
+
+        # Living ASCII night-sky & creatures filling the right side of the hero banner
+        life = Gtk.Label(xalign=1, yalign=0.5)
+        life.set_can_focus(False)
+        life.set_ellipsize(Pango.EllipsizeMode.NONE)
+        hero.pack_end(life, True, True, 0)
+        state = {'tick': 0, 'cols': 48, 'focused': True, 'timer': None}
+
+        def draw_life():
+            if state['cols'] < 18:
+                life.set_markup('')
+            else:
+                state['tick'] += 1
+                life.set_markup(render_hero_life(state['tick'], state['cols']))
+            return True
+
+        def schedule(ms):
+            if state['timer'] is not None:
+                GLib.source_remove(state['timer'])
+            state['timer'] = GLib.timeout_add(ms, draw_life)
+
+        def on_alloc(_w, rect):
+            avail = rect.width - 740  # eye (270) + banner (~430) + spacing/padding
+            new_cols = max(0, min(96, avail // 8))
+            if abs(new_cols - state['cols']) >= 4 or (new_cols < 18) != (state['cols'] < 18):
+                state['cols'] = new_cols
+                draw_life()
+
+        hero.connect('size-allocate', on_alloc)
+        self.connect('focus-in-event', lambda *_: (state.update(focused=True), schedule(140), False)[2])
+        self.connect('focus-out-event', lambda *_: (state.update(focused=False), schedule(500), False)[2])
+        draw_life()
+        schedule(140)
         return hero
 
     def eye(self):
@@ -322,7 +447,7 @@ class Manager(Gtk.Window):
             ucm.add_script(WebKit2.UserScript(EYE_PACE_JS, WebKit2.UserContentInjectedFrames.ALL_FRAMES,
                                               WebKit2.UserScriptInjectionTime.START, None, None))
             view = WebKit2.WebView.new_with_user_content_manager(ucm)
-            view.set_background_color(Gdk.RGBA(0, 0, 0, 0))
+            view.set_background_color(Gdk.RGBA(9 / 255, 15 / 255, 25 / 255, 1.0))
             view.set_size_request(270, 215)
             view.set_can_focus(False)
             # the eye page stays on its own file: no links, no network
