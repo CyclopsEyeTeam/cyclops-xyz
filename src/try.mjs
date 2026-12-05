@@ -4,6 +4,8 @@ import { join, dirname } from 'node:path';
 import { spawn } from 'node:child_process';
 import { scan } from './scan.mjs';
 import { latestSnapshot } from './save.mjs';
+import { packArchive, FLAGS } from './xyz-archive.mjs';
+import { LOADER_URL, LOADER_IMPORT } from './xyz-loader.mjs';
 
 export const RAM = () => process.env.XYZ_RAM || '/dev/shm/xyz';
 
@@ -24,20 +26,32 @@ export function tryInRam(p, command, { who = 'agent', stdio = 'inherit' } = {}) 
   const { files, bytes } = trySize(p), mb = bytes / 1048576;
   if (mb > p.config.tryMaxMB) throw new Error(`Y is ${mb.toFixed(1)} MB, more than this project's RAM limit (${p.config.tryMaxMB} MB, "tryMaxMB" in xyz.json)`);
   const dir = join(RAM(), `${p.name}-${Date.now()}`);
-  const cleanup = () => { try { rmSync(dir, { recursive: true, force: true }); } catch {} };
+  const archiveFile = `${dir}.xyz`;
+  const cleanup = () => { try { rmSync(dir, { recursive: true, force: true }); } catch {} try { rmSync(archiveFile, { force: true }); } catch {} };
   const onSig = () => { cleanup(); process.exit(130); };
   process.once('SIGINT', onSig); process.once('SIGTERM', onSig);
   const t0 = Date.now();
+  const env = { ...process.env, XYZ_TRY: '1' };
+  let runCwd = dir;
   try {
     mkdirSync(dir, { recursive: true });
-    for (const [rel, f] of Object.entries(files)) {
-      const to = join(dir, rel); mkdirSync(dirname(to), { recursive: true });
-      if (f.link !== undefined) symlinkSync(f.link, to); else cpSync(join(p.y, rel), to);
+    if (p.config.bundle) {
+      packArchive(p, { outPath: archiveFile, includeX: false, includeZ: false, flags: FLAGS.UNSEALED });
+      for (const d of p.config.deps ?? []) if (existsSync(join(p.y, d))) symlinkSync(join(p.y, d), join(dir, d));
+      env.XYZ_ARCHIVE = archiveFile;
+      env.XYZ_ARCHIVE_ROOT = dir;
+      env.XYZ_LOADER = LOADER_URL;
+      env.NODE_OPTIONS = `${process.env.NODE_OPTIONS || ''} ${LOADER_IMPORT}`.trim();
+    } else {
+      for (const [rel, f] of Object.entries(files)) {
+        const to = join(dir, rel); mkdirSync(dirname(to), { recursive: true });
+        if (f.link !== undefined) symlinkSync(f.link, to); else cpSync(join(p.y, rel), to);
+      }
+      for (const d of p.config.deps ?? []) if (existsSync(join(p.y, d))) cpSync(join(p.y, d), join(dir, d), { recursive: true, verbatimSymlinks: true });
     }
-    for (const d of p.config.deps ?? []) if (existsSync(join(p.y, d))) cpSync(join(p.y, d), join(dir, d), { recursive: true, verbatimSymlinks: true });
   } catch (e) { cleanup(); process.off('SIGINT', onSig); process.off('SIGTERM', onSig); throw e; }
   return new Promise(res => {
-    const c = spawn('sh', ['-c', command], { cwd: dir, stdio, env: { ...process.env, XYZ_TRY: '1' } });
+    const c = spawn('sh', ['-c', command], { cwd: runCwd, stdio, env });
     c.on('close', code => {
       cleanup(); process.off('SIGINT', onSig); process.off('SIGTERM', onSig);
       const r = { at: Date.now(), who, command, ok: code === 0, code: code ?? 1, ms: Date.now() - t0, mb: Number(mb.toFixed(1)) };

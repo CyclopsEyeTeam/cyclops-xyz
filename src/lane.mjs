@@ -67,7 +67,7 @@ export function startLane(p, { why, who, fromLive = false }) {
   return withLock(p.z, () => {
     let files;
     if (fromLive) {
-      let cur = null; try { cur = basename(readlinkSync(join(p.x, 'current'))); } catch {}
+      let cur = null; try { cur = basename(readlinkSync(join(p.x, 'current'))).replace(/\.xyz$/, ''); } catch {}
       if (!cur) throw new Error('nothing is live in X yet; start a lane from Y without --live');
       files = SAVE.loadSnapshot(p.z, cur).files;
     } else {

@@ -27,6 +27,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { packArchive, FLAGS } from './xyz-archive.mjs';
+import { RAM } from './try.mjs';
 
 const XYZ_DIR = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const LINKED = ['node_modules', '.venv', 'venv'];
@@ -115,12 +117,32 @@ export async function runRemote(s, { p, target: t, who, whole, localOnly = [], p
     if (!rsync(t, ['-rtL', '--mkpath', `${stage}/`, `${t.id}:xyz-remote/`], say)) return null;
   } finally { fs.rmSync(stage, { recursive: true, force: true }); }
 
-  // 2. the tree, copied there from the last tree sent where unchanged
-  const keep = new Set([...LINKED, ...(p.config.deps ?? [])]);
-  const excludes = ['.git', '.xyz', '.xyz-lane', ...(p.config.skip ?? []).filter((x) => !keep.has(x))];
-  say(`xyz: sending ${path.basename(s.root)} to ${t.label}…`);
-  if (!rsync(t, ['-rlptD', '--copy-unsafe-links', '--delete', '--mkpath', '--copy-dest=../../Y',
-    ...excludes.map((x) => `--exclude=${x}`), `${s.root}/`, `${t.id}:xyz-remote/${home}/incoming/${id}/`], say)) return null;
+  // 2. the tree: when bundle:true, ship a single .xyz binary over SSH; otherwise rsync loose files.
+  const useBundle = !!p.config.bundle;
+  if (useBundle) {
+    const ram = RAM(); fs.mkdirSync(ram, { recursive: true });
+    const localArchive = path.join(ram, `${name}-remote-${id}.xyz`);
+    try {
+      packArchive(p, { outPath: localArchive, includeX: false, includeZ: false, yRoot: s.root, flags: FLAGS.UNSEALED });
+      say(`xyz: sending single .xyz bundle (${Math.ceil(fs.statSync(localArchive).size / 1024)} KB) to ${t.label}…`);
+      const [scmd, ...spre] = sshCmd(t);
+      const put = spawnSync(scmd, [...spre, t.id, `mkdir -p "$HOME/xyz-remote/${home}/incoming" && cat > "$HOME/xyz-remote/${home}/incoming/${id}.xyz"`], {
+        input: fs.readFileSync(localArchive),
+        encoding: 'utf8',
+        timeout: 600_000,
+      });
+      if (put.error || put.status !== 0) {
+        say(`xyz: sending .xyz bundle to ${t.label} failed: ${(put.stderr || put.error?.message || '').trim().slice(0, 200)}`);
+        return null;
+      }
+    } finally { try { fs.rmSync(localArchive, { force: true }); } catch {} }
+  } else {
+    const keep = new Set([...LINKED, ...(p.config.deps ?? [])]);
+    const excludes = ['.git', '.xyz', '.xyz-lane', ...(p.config.skip ?? []).filter((x) => !keep.has(x))];
+    say(`xyz: sending ${path.basename(s.root)} to ${t.label}…`);
+    if (!rsync(t, ['-rlptD', '--copy-unsafe-links', '--delete', '--mkpath', '--copy-dest=../../Y',
+      ...excludes.map((x) => `--exclude=${x}`), `${s.root}/`, `${t.id}:xyz-remote/${home}/incoming/${id}/`], say)) return null;
+  }
 
   // 3. the run; the tree it ran becomes the base for the next one.
   // --local and a clean XYZ environment: the run there must never go anywhere else, nor think it is in a promote here.
@@ -128,9 +150,12 @@ export async function runRemote(s, { p, target: t, who, whole, localOnly = [], p
     '--max-age-hours', String(s.maxAgeHours), ...(whole ? [] : s.files)];
   const script = [
     `R="$HOME/xyz-remote"; H="$R/${home}"; IN="$H/incoming/${id}"`,
-    `mkdir -p "$R/scratch"; printf '%s\\n' "$H" > "$IN/.xyz"; cd "$IN" || exit 0`,
     // our Node when this server can run it, else its own
     `N="$R/bin/node"; "$N" --version >/dev/null 2>&1 || N=node`,
+    ...(useBundle ? [
+      `"$N" "$R/xyz/bin/xyz.mjs" unpack "$H/incoming/${id}.xyz" --to "$H/incoming/${id}-pkg" --no-verify >/dev/null && mv "$H/incoming/${id}-pkg/Y" "$IN" && rm -rf "$H/incoming/${id}-pkg" "$H/incoming/${id}.xyz"`,
+    ] : []),
+    `mkdir -p "$R/scratch"; printf '%s\\n' "$H" > "$IN/.xyz"; cd "$IN" || exit 0`,
     `echo ${MARK}start`,
     `env -u XYZ_TEST_REMOTE -u XYZ_TEST_REMOTE_FALLBACK -u XYZ_VERSION -u XYZ_IN_TURN -u XYZ_CHECK_COPY -u XYZ_HOME -u XYZ_Y -u XYZ_TEST_SCOPED PATH="$R/bin:$PATH" XYZ_ROOT="$R/projects" XYZ_TEST_SCRATCH="$R/scratch" XYZ_WHO=${q(who || 'agent')} "$N" "$R/xyz/bin/xyz.mjs" ${args.map(q).join(' ')}`,
     `rc=$?`,

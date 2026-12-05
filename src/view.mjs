@@ -11,7 +11,7 @@ const ago = at => { const s = (Date.now() - at) / 1000; return s < 90 ? 'just no
 const lastLine = f => { try { const ls = readFileSync(f, 'utf8').trim().split('\n'); return JSON.parse(ls.at(-1)); } catch { return null; } };
 
 export function liveInfo(p) {
-  let current = null; try { current = basename(readlinkSync(join(p.x, 'current'))); } catch {}
+  let current = null; try { current = basename(readlinkSync(join(p.x, 'current'))).replace(/\.xyz$/, ''); } catch {}
   const h = lastLine(join(p.x, 'history.jsonl'));
   let label = null; try { const seen = [...new Set(readFileSync(join(p.x, 'history.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l)).filter(x => x.kind === 'promote').map(x => x.version))]; if (current) label = `v${seen.indexOf(current) + 1}`; } catch {}
   return { current, label, since: h?.at ?? null, receipt: h?.receipt ?? null, servicesFromX: !!p.config.servicesFromX, services: p.config.services };

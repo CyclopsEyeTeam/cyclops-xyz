@@ -61,6 +61,9 @@ import { takeTurn, queueNow } from './queue.mjs';
 import { remoteAsked, remoteWhenBusy, runRemote, localOnlyOf } from './remote.mjs';
 import { scan, diff as diffTrees } from './scan.mjs';
 import { latestSnapshot, loadSnapshot } from './save.mjs';
+import { packArchive, FLAGS } from './xyz-archive.mjs';
+import { LOADER_URL, LOADER_IMPORT } from './xyz-loader.mjs';
+import { RAM } from './try.mjs';
 
 const VERSION = 2;
 
@@ -249,6 +252,12 @@ function runFile(s, file, work, index) {
     XYZ_TEST_FOOTPRINT_IGNORE: ignore.join(':'), XYZ_TEST_FOOTPRINT_NOLIST: nolist.join(':'),
   });
   if (s.recorder === 'node') env.NODE_OPTIONS = `${process.env.NODE_OPTIONS || ''} ${RECORDER_IMPORT}`.trim();
+  if (s.bundleArchive) {
+    env.XYZ_ARCHIVE = s.bundleArchive;
+    env.XYZ_ARCHIVE_ROOT = s.bundleRoot || s.root;
+    env.XYZ_LOADER = LOADER_URL;
+    if (!String(env.NODE_OPTIONS || '').includes(LOADER_IMPORT)) env.NODE_OPTIONS = `${env.NODE_OPTIONS || ''} ${LOADER_IMPORT}`.trim();
+  }
   const run = s.c.run ?? ['node', '--test', '{file}'];
   let [cmd, args] = Array.isArray(run) ? [run[0], run.slice(1).map(a => fill(a, vars))] : ['sh', ['-c', fill(run, { ...vars, file: `'${file.replace(/'/g, `'\\''`)}'` })]];
   if (s.recorder === 'strace') { args = ['-f', '-qq', '-e', `trace=${STRACE_CALLS}`, '-o', `${footprint}.strace`, cmd, ...args]; cmd = 'strace'; }
@@ -368,7 +377,7 @@ function changedPaths(p, root) {
     const { id } = JSON.parse(fs.readFileSync(path.join(root, '.xyz-lane'), 'utf8'));
     base = JSON.parse(fs.readFileSync(path.join(p.z, 'lanes', id, 'base.json'), 'utf8'));
   } catch {
-    let cur = null; try { cur = path.basename(fs.readlinkSync(path.join(p.x, 'current'))); } catch {}
+    let cur = null; try { cur = path.basename(fs.readlinkSync(path.join(p.x, 'current'))).replace(/\.xyz$/, ''); } catch {}
     base = cur ? loadSnapshot(p.z, cur).files : (latestSnapshot(p.z)?.files ?? {});
   }
   const now = scan(root, p.z, { skip, prev: base }).files;
@@ -447,7 +456,21 @@ export async function testCli({ p, rest, flags, who, fail }) {
     console.error('xyz: running here instead, in turn');
   }
   const giveBack = queued || (target && !process.env.XYZ_IN_TURN) ? takeTurn(p, { label: `xyz test${s.full ? ' --full' : ''} in ${path.basename(root)}`, who }) : () => {};
-  try { await runSuite(s, { p, flags, who, fail }); } finally { giveBack(); }
+  let ownBundle = null;
+  if (process.env.XYZ_ARCHIVE && fs.existsSync(process.env.XYZ_ARCHIVE)) {
+    s.bundleArchive = process.env.XYZ_ARCHIVE;
+    s.bundleRoot = process.env.XYZ_ARCHIVE_ROOT || root;
+  } else if (p.config.bundle && s.recorder === 'node') {
+    const ram = RAM(); fs.mkdirSync(ram, { recursive: true });
+    ownBundle = path.join(ram, `${p.name}-test-${Date.now()}-${process.pid}.xyz`);
+    packArchive(p, { outPath: ownBundle, includeX: false, includeZ: true, zOnlyBuffer: true, yRoot: root, flags: FLAGS.UNSEALED });
+    s.bundleArchive = ownBundle;
+    s.bundleRoot = root;
+  }
+  try { await runSuite(s, { p, flags, who, fail }); } finally {
+    if (ownBundle) { try { fs.rmSync(ownBundle, { force: true }); } catch {} }
+    giveBack();
+  }
 }
 
 // Two parts of one whole suite (split runs) as one status.

@@ -10,7 +10,7 @@ import { getBlob } from './store.mjs';
 import { getLane, laneHere } from './lane.mjs';
 
 const isText = buf => !buf.subarray(0, 8000).includes(0);
-const currentLive = p => { try { return basename(readlinkSync(join(p.x, 'current'))); } catch { return null; } };
+const currentLive = p => { try { return basename(readlinkSync(join(p.x, 'current'))).replace(/\.xyz$/, ''); } catch { return null; } };
 const skipFor = p => [...(p.config.skip ?? []), '.xyz-lane', ...(p.config.deps ?? []), 'node_modules', '.venv', 'venv'];
 
 function fileDiff(z, rel, a, b, labelA, labelB) {

@@ -12,8 +12,11 @@ import { writeAtomic } from './atomic.mjs';
 import { nextId, writeReceipt } from './receipts.mjs';
 import { takeTurn, queueNow } from './queue.mjs';
 import { remoteWhenBusy } from './remote.mjs';
+import { packArchive, sealArchive, readArchive, FLAGS } from './xyz-archive.mjs';
+import { LOADER_URL, LOADER_IMPORT } from './xyz-loader.mjs';
+import { RAM } from './try.mjs';
 
-const current = p => { try { return basename(readlinkSync(join(p.x, 'current'))); } catch { return null; } };
+const current = p => { try { return basename(readlinkSync(join(p.x, 'current'))).replace(/\.xyz$/, ''); } catch { return null; } };
 /** Plain number of a version: v1 is the first one ever promoted. */
 export const versionNumber = (p, version) => { const seen = [...new Set(history(p).filter(h => h.kind === 'promote').map(h => h.version))]; const i = seen.indexOf(version); return i < 0 ? seen.length + 1 : i + 1; };
 const history = p => { try { return readFileSync(join(p.x, 'history.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)); } catch { return []; } };
@@ -21,7 +24,10 @@ const history = p => { try { return readFileSync(join(p.x, 'history.jsonl'), 'ut
 function switchTo(p, version) {
   const tmp = join(p.x, `current.${process.pid}.tmp`);
   try { rmSync(tmp, { force: true }); } catch {}
-  symlinkSync(join('versions', version), tmp);
+  const target = !existsSync(join(p.x, 'versions', version)) && existsSync(join(p.x, 'versions', `${version}.xyz`))
+    ? join('versions', `${version}.xyz`)
+    : join('versions', version);
+  symlinkSync(target, tmp);
   renameSync(tmp, join(p.x, 'current'));
 }
 
@@ -88,29 +94,82 @@ export function promote(p, { who = 'agent', saved = false, from = null, lane = n
   const version = snap.id, dir = join(p.x, 'versions', version);
   const fail = (c, where) => new Error(`check failed${where} ("${activeCheck}", exit ${c.status}); nothing went live.\n${String(c.stdout + c.stderr).trim().split('\n').slice(-15).join('\n')}`);
   const what = lane ? `promote ${lane.id}` : from ? `promote ${from}` : 'promote';
-  if (runCheck && !exact) {
-    const { done, env } = checkTurn(p, what, who);
-    let c; try { c = spawnSync('sh', ['-c', activeCheck], { cwd: p.y, env: { ...process.env, XYZ_HOME: p.home, XYZ_VERSION: version, XYZ_Y: p.y, ...changedEnv, ...env }, encoding: 'utf8', maxBuffer: 64 << 20 }); } finally { done(); }
-    if (c.status !== 0) throw fail(c, '');
-  }
-  // build the version outside the lock (snapshots and blobs never change); its own tmp folder per process
+  let bundleSealed = null;
   let tmp = null;
-  if (!existsSync(dir)) {
-    tmp = `${dir}.${process.pid}.tmp`; rmSync(tmp, { recursive: true, force: true });
-    for (const [rel, f] of Object.entries(snap.files)) {
-      const to = join(tmp, rel); mkdirSync(dirname(to), { recursive: true });
-      if (f.link !== undefined) symlinkSync(f.link, to); else writeAtomic(to, getBlob(p.z, f.hash), f.mode ?? 0o644);
+
+  if (p.config.bundle && !existsSync(join(p.x, 'versions', `${version}.xyz`))) {
+    // Test-on-the-way promotion: pack candidate into an unsealed .xyz in RAM, test directly against it,
+    // update Z/test-buffer & seal on pass, then place ONLY that single verified .xyz artifact into X/versions/.
+    const ram = RAM(); mkdirSync(ram, { recursive: true });
+    const candPath = join(ram, `${p.name}-${version}-${process.pid}.xyz`);
+    let stageY = null;
+    try {
+      let yRoot = p.y;
+      if (exact) {
+        stageY = join(ram, `${p.name}-${version}-${process.pid}-y`);
+        rmSync(stageY, { recursive: true, force: true });
+        for (const [rel, f] of Object.entries(snap.files)) {
+          const to = join(stageY, rel); mkdirSync(dirname(to), { recursive: true });
+          if (f.link !== undefined) symlinkSync(f.link, to); else writeAtomic(to, getBlob(p.z, f.hash), f.mode ?? 0o644);
+        }
+        mkdirSync(stageY, { recursive: true });
+        writeAtomic(join(stageY, '.xyz'), p.home + '\n');
+        yRoot = stageY;
+      }
+      packArchive(p, { outPath: candPath, includeX: false, includeZ: true, zOnlyBuffer: true, yRoot, flags: FLAGS.UNSEALED });
+      if (runCheck) {
+        const turn = checkTurn(p, what, who), done = turn.done;
+        const env = {
+          ...process.env,
+          XYZ_HOME: p.home,
+          XYZ_VERSION: version,
+          XYZ_Y: p.y,
+          ...(exact ? { XYZ_CHECK_COPY: '1' } : {}),
+          XYZ_ARCHIVE: candPath,
+          XYZ_ARCHIVE_ROOT: yRoot,
+          XYZ_LOADER: LOADER_URL,
+          NODE_OPTIONS: `${process.env.NODE_OPTIONS || ''} ${LOADER_IMPORT}`.trim(),
+          ...changedEnv,
+          ...turn.env,
+        };
+        let c; try { c = spawnSync('sh', ['-c', activeCheck], { cwd: yRoot, env, encoding: 'utf8', maxBuffer: 64 << 20 }); } finally { done(); }
+        if (c.status !== 0) { rmSync(candPath, { force: true }); throw fail(c, ' on candidate .xyz bundle'); }
+      }
+      const zUpdates = {};
+      const bf = join(p.z, 'test-buffer', 'buffer.json');
+      if (existsSync(bf)) zUpdates['test-buffer/buffer.json'] = readFileSync(bf);
+      sealArchive(candPath, { tested: runCheck, promoted: true, zUpdates });
+      mkdirSync(join(p.x, 'versions'), { recursive: true });
+      writeAtomic(join(p.x, 'versions', `${version}.xyz`), readFileSync(candPath), 0o644);
+      bundleSealed = `${version}.xyz`;
+    } finally {
+      try { rmSync(candPath, { force: true }); } catch {}
+      if (stageY) { try { rmSync(stageY, { recursive: true, force: true }); } catch {} }
     }
-    mkdirSync(tmp, { recursive: true });
-    for (const d of p.config.deps ?? []) if (existsSync(join(p.y, d))) cpSync(join(p.y, d), join(tmp, d), { recursive: true, verbatimSymlinks: true });
-    writeAtomic(join(tmp, '.xyz-version'), JSON.stringify({ version, at: Date.now(), from: p.y }) + '\n');
-    writeAtomic(join(tmp, '.xyz'), p.home + '\n'); // scripts find the project (and Z) as they would in Y
-    if (runCheck && exact) {
-      // inside the copy, `xyz status` answers for the copy: is it still exactly the saved state?
-      const turn = checkTurn(p, what, who), done = turn.done;
-      const env = { ...process.env, XYZ_HOME: p.home, XYZ_CHECK_COPY: '1', XYZ_VERSION: version, XYZ_Y: p.y, ...changedEnv, ...turn.env }; // the check runs in this promote's turn
-      let c; try { c = spawnSync('sh', ['-c', activeCheck], { cwd: tmp, env, encoding: 'utf8', maxBuffer: 64 << 20 }); } finally { done(); }
-      if (c.status !== 0) { rmSync(tmp, { recursive: true, force: true }); throw fail(c, lane ? ` on ${lane.id}'s copy` : ' on the saved copy'); }
+  } else if (!p.config.bundle) {
+    if (runCheck && !exact) {
+      const { done, env } = checkTurn(p, what, who);
+      let c; try { c = spawnSync('sh', ['-c', activeCheck], { cwd: p.y, env: { ...process.env, XYZ_HOME: p.home, XYZ_VERSION: version, XYZ_Y: p.y, ...changedEnv, ...env }, encoding: 'utf8', maxBuffer: 64 << 20 }); } finally { done(); }
+      if (c.status !== 0) throw fail(c, '');
+    }
+    // build the version outside the lock (snapshots and blobs never change); its own tmp folder per process
+    if (!existsSync(dir)) {
+      tmp = `${dir}.${process.pid}.tmp`; rmSync(tmp, { recursive: true, force: true });
+      for (const [rel, f] of Object.entries(snap.files)) {
+        const to = join(tmp, rel); mkdirSync(dirname(to), { recursive: true });
+        if (f.link !== undefined) symlinkSync(f.link, to); else writeAtomic(to, getBlob(p.z, f.hash), f.mode ?? 0o644);
+      }
+      mkdirSync(tmp, { recursive: true });
+      for (const d of p.config.deps ?? []) if (existsSync(join(p.y, d))) cpSync(join(p.y, d), join(tmp, d), { recursive: true, verbatimSymlinks: true });
+      writeAtomic(join(tmp, '.xyz-version'), JSON.stringify({ version, at: Date.now(), from: p.y }) + '\n');
+      writeAtomic(join(tmp, '.xyz'), p.home + '\n'); // scripts find the project (and Z) as they would in Y
+      if (runCheck && exact) {
+        // inside the copy, `xyz status` answers for the copy: is it still exactly the saved state?
+        const turn = checkTurn(p, what, who), done = turn.done;
+        const env = { ...process.env, XYZ_HOME: p.home, XYZ_CHECK_COPY: '1', XYZ_VERSION: version, XYZ_Y: p.y, ...changedEnv, ...turn.env }; // the check runs in this promote's turn
+        let c; try { c = spawnSync('sh', ['-c', activeCheck], { cwd: tmp, env, encoding: 'utf8', maxBuffer: 64 << 20 }); } finally { done(); }
+        if (c.status !== 0) { rmSync(tmp, { recursive: true, force: true }); throw fail(c, lane ? ` on ${lane.id}'s copy` : ' on the saved copy'); }
+      }
     }
   }
   return withLock(p.z, () => {
@@ -172,7 +231,7 @@ export function pruneVersions(p, { keep = 3, dryRun = false } = {}) {
   const vdir = join(p.x, 'versions');
   if (!existsSync(vdir)) return { name: p.name, kept: [], removed: [], freedBytes: 0, dryRun };
   return withLock(p.z, () => {
-    const entries = readdirSync(vdir).filter(n => !n.endsWith('.tmp'));
+    const entries = [...new Set(readdirSync(vdir).filter(n => !n.endsWith('.tmp')).map(n => n.replace(/\.xyz$/, '')))];
     const present = new Set(entries);
     const cur = current(p);
     const keepList = [];
@@ -195,8 +254,12 @@ export function pruneVersions(p, { keep = 3, dryRun = false } = {}) {
     let freedBytes = 0;
     for (const v of toRemove) {
       const target = join(vdir, v);
-      freedBytes += dirBytes(target);
-      if (!dryRun) rmSync(target, { recursive: true, force: true });
+      const bundle = join(vdir, `${v}.xyz`);
+      freedBytes += dirBytes(target) + (existsSync(bundle) ? dirBytes(bundle) : 0);
+      if (!dryRun) {
+        rmSync(target, { recursive: true, force: true });
+        if (existsSync(bundle)) rmSync(bundle, { force: true });
+      }
     }
     return { name: p.name, kept: keepList, removed: toRemove, freedBytes, dryRun };
   });

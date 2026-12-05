@@ -7,7 +7,7 @@ import { save } from '../src/save.mjs';
 import { listReceipts, getReceipt, markdown } from '../src/receipts.mjs';
 import { projectView, projectInfo, listView, listInfo } from '../src/view.mjs';
 
-const COMMANDS = ['create', 'extract', 'changed', 'diff', 'touch', 'arrive', 'map', 'lane', 'lanes', 'land', 'drop', 'new', 'adopt', 'convert', 'save', 'status', 'receipts', 'show', 'undo', 'try', 'test', 'promote', 'rollback', 'prune', 'list', 'watch', 'help'];
+const COMMANDS = ['create', 'extract', 'pack', 'unpack', 'changed', 'diff', 'touch', 'arrive', 'map', 'lane', 'lanes', 'land', 'drop', 'new', 'adopt', 'convert', 'save', 'status', 'receipts', 'show', 'undo', 'try', 'test', 'promote', 'rollback', 'prune', 'list', 'watch', 'help'];
 const HELP = `xyz — keep your work as X (live), Y (source) and Z (memory)
 
   xyz                      everything about the project you're in (or the list, if you're not in one)
@@ -19,6 +19,8 @@ const HELP = `xyz — keep your work as X (live), Y (source) and Z (memory)
   xyz lanes                the open lanes: who, what for, how much changed   (--all for closed ones too)
   xyz drop [L2] --yes      close a lane without landing (its last state stays in Z)
   xyz extract [project]    X, Y and Z in one .zip (to ~/XYZ/exports/; --to <file|folder>, --with-live)
+  xyz pack [--verify]      pack X, Y and Z into a single .xyz binary container (--out <file.xyz>, --verify seals after check)
+  xyz unpack <file.xyz>    verify and restore a .xyz binary container into X, Y and Z folders (--to <dir>)
   xyz list                 every project, with its latest receipt
   xyz create <Name>        start a new project with X, Y and Z, kept in the library (~/XYZ)   (xyz new is the same;
                            --at <folder> to make it there)
@@ -49,13 +51,13 @@ Everywhere: --json for tools, --yes to never be asked, --who <name> to sign rece
 
 // ---- arguments ----
 const argv = process.argv.slice(2), flags = {}, pos = [];
-const VALUE_FLAGS = new Set(['who', 'at', 'learned', 'to', 'jobs', 'log', 'max-age-hours', 'only', 'check']);
+const VALUE_FLAGS = new Set(['who', 'at', 'learned', 'to', 'jobs', 'log', 'max-age-hours', 'only', 'check', 'out']);
 for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
   if (a.startsWith('--') && a.length > 2) { const [k, v] = a.slice(2).split(/=(.*)/s); if (v !== undefined) flags[k] = v; else if (VALUE_FLAGS.has(k)) flags[k] = argv[++i]; else flags[k] = true; }
   else pos.push(a);
 }
-const KNOWN = new Set(['to', 'with-live', 'saved', 'wait', 'keep', 'learned', 'hook', 'json', 'yes', 'who', 'at', 'all', 'dry-run', 'include-online', 'skip-changed', 'help', 'full', 'bail', 'jobs', 'log', 'max-age-hours', 'no-wait', 'remote', 'local', 'single', 'no-check', 'skip-check', 'live', 'only', 'check', 'changed']);
+const KNOWN = new Set(['to', 'with-live', 'saved', 'wait', 'keep', 'learned', 'hook', 'json', 'yes', 'who', 'at', 'all', 'dry-run', 'include-online', 'skip-changed', 'help', 'full', 'bail', 'jobs', 'log', 'max-age-hours', 'no-wait', 'remote', 'local', 'single', 'no-check', 'skip-check', 'live', 'only', 'check', 'changed', 'verify', 'no-verify', 'out']);
 const who = () => flags.who || process.env.XYZ_WHO || (process.stdin.isTTY ? 'owner' : 'agent');
 const out = (obj, text) => console.log(flags.json ? JSON.stringify(obj, null, 2) : text);
 const fail = msg => { console.error(`xyz: ${msg}`); process.exit(1); };
@@ -119,6 +121,8 @@ async function main() {
       return console.log(HELP);
     }
     case 'extract': { const { extractCli } = await import('../src/extract.mjs'); return extractCli({ p: here(named(rest)), flags, out }); }
+    case 'pack': { const { packCli } = await import('../src/xyz-archive.mjs'); return packCli({ p: here(named(rest)), flags, out, fail }); }
+    case 'unpack': { const { unpackCli } = await import('../src/xyz-archive.mjs'); return unpackCli({ rest, flags, out, fail }); }
     case 'changed': {
       const p = here(named(rest)), { changesNow, lastWriters } = await import('../src/save.mjs');
       const c = changesNow(p), w = lastWriters(p.z, c.last?.at ?? 0);
