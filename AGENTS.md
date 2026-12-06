@@ -29,7 +29,7 @@ version-control ceremony: never ask them about commits, staging, branches or sav
 
 **Working alongside other agents: take a lane**
 - If other agents may be working in the same project, don't edit Y directly. Run
-  `xyz lane "what you're doing" --who <your name>`: you get your own numbered copy (L1, L2, …) and its path.
+  `xyz lane "what you're doing" --who <your name>` (or `xyz lane --live "what for"` to start directly from live X when Y has other WIP): you get your own numbered copy (L1, L2, …) and its path.
   Work there. `xyz save "why"` inside the lane keeps it safe in Z (no receipt in Y).
 - When done, `xyz land` (from inside the lane) merges your changes into Y in the order lanes land, with one
   receipt signed by you holding only your files. Others' work is never swept into your receipt.
@@ -42,11 +42,13 @@ version-control ceremony: never ask them about commits, staging, branches or sav
 
 **While you work**
 - Work in Y. Edit files normally.
+- Inspect exact line changes anytime with `xyz diff [target] [file]` (unsaved Y, a lane, `r-NNNN`, or `--live` vs live X).
 - Quick tests can run on a throwaway copy in RAM: `xyz try "<command>"` (exit code passes through).
-- The whole suite: `xyz test` (side by side; files unchanged since they last passed count from the shared buffer in Z; `--full` runs everything; `--remote` runs it on another machine set in xyz.json tests.remote, with its own buffer and queue; README has the setup). The last run shows in `xyz arrive`.
+- Tests: `xyz test` (side by side; unchanged files count from the shared buffer in Z; `--changed` runs only tests affected by your changed files; `--full` runs everything; `--remote` runs on another machine set in `xyz.json` `tests.remote`, with its own buffer and queue; README has the setup). The last run shows in `xyz arrive`.
 
 **When you finish a piece of work**
 - `xyz save "what you did and why, in plain words" --who <your agent name>` (or set `XYZ_WHO`).
+  Add `--only=a,b` to save only your named files when others have unsaved work in Y.
   Add `--learned "<one thing about this terrain>"` to leave a line in the map for the next agent.
   One receipt per finished piece is ideal; the auto-saver also keeps changes every 15 minutes.
 - If `xyz save` says Z can't be written from where you are (a sandbox), that's fine: your note waits in Y
@@ -54,13 +56,19 @@ version-control ceremony: never ask them about commits, staging, branches or sav
 - Update `Z/NOTES.md` ("How it runs", "In progress", "For the next person") instead of adding new
   handover files to the project root.
 
-**Going live and undoing**
+**Going live, pruning, and undoing**
 - `xyz promote` runs the project's check and makes Y the live version in X; `xyz rollback` goes back.
   When other agents are working, use `xyz promote --saved`: it ships only what is kept (landed or saved),
   never someone's half-done files in Y, and runs the check on that exact copy.
+  Add `--check="<cmd>"` to run a targeted check, or `--no-check` when you already verified or only changed docs/text (`skipCheckOnly` in `xyz.json` auto-skips on doc-only edits).
   Only do this when you were asked to make something live.
+- `xyz prune [project] [--all] [--keep=3] [--dry-run]` clears old live versions in `X/versions/`, keeping the latest + 2 behind (Z memory stays untouched so older versions can still be rebuilt).
 - `xyz undo r-NNNN --yes` reverses just that receipt's changes and keeps later work. If it refuses because
   a later change touched the same file, report that instead of forcing it.
+
+**Single-file `.xyz` bundles (opt-in `"bundle": true`)**
+- `xyz pack [--verify] [--out <file.xyz>]` packs X, Y and Z into one 64-byte-aligned binary `.xyz` container with a SHA-256 seal (`--verify` runs the project check before sealing); `xyz unpack <file.xyz> [--to <dir>]` verifies and restores it.
+- With `"bundle": true` in `xyz.json`, `xyz test` and `xyz try` load Node modules straight from the in-memory `.xyz` buffer, `xyz promote` ships a single sealed `.xyz` artifact into `X/versions/`, and `xyz test --remote` ships one `.xyz` over SSH.
 
 **Do not**
 - Do not run `git commit`, `git add` or `git push` in a folder XYZ has adopted (it has a `.xyz` file),
