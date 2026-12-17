@@ -27,7 +27,7 @@ const HELP = `xyz — keep your work as X (live), Y (source) and Z (memory)
                            --single: one folder made here that is X (live), with Y/ and Z/ inside it
   xyz adopt <folder>       bring a folder in where it is; it becomes Y
   xyz convert <folder>     bring a git folder in, keeping its story    (--dry-run to only look · --all [folder] · --include-online)
-  xyz save "why"           keep how Y is now, with a receipt saying why   (--only a,b: just those files · --learned "<tip>" adds to the map)
+  xyz save "why"           keep how Y is now, with a receipt saying why   (--only a,b: just those files · --who <you> in a busy Y keeps only your own signed files and leaves the rest unsaved · --all: everything unsaved · --learned "<tip>" adds to the map)
   xyz receipts [n]         the latest receipts
   xyz show <receipt>       one receipt in full                         e.g. xyz show r-0042
   xyz diff [target] [file] unified line diff (unsaved Y, a lane, r-0042, or --live vs live X)
@@ -125,7 +125,7 @@ async function main() {
     case 'unpack': { const { unpackCli } = await import('../src/xyz-archive.mjs'); return unpackCli({ rest, flags, out, fail }); }
     case 'changed': {
       const p = here(named(rest)), { changesNow, lastWriters } = await import('../src/save.mjs');
-      const c = changesNow(p), w = lastWriters(p.z, c.last?.at ?? 0);
+      const c = changesNow(p), dirty = [...c.changed, ...c.added, ...c.removed], w = lastWriters(p.z, c.last?.at ?? 0, dirty);
       const rows = [...c.changed.map(f => ['~', f]), ...c.added.map(f => ['+', f]), ...c.removed.map(f => ['-', f])].map(([k, f]) => ({ kind: k, file: f, by: w.get(f) ?? null }));
       return out(rows, rows.length ? rows.map(r => `${r.kind} ${r.file}${r.by ? `   — ${r.by}` : '   — (not known)'}`).join('\n') + `\n${rows.length} unsaved file${rows.length === 1 ? '' : 's'}` : 'Nothing unsaved in Y.');
     }
@@ -179,20 +179,38 @@ async function main() {
       const only = typeof flags.only === 'string'
         ? flags.only.split(',').map(s => s.trim()).filter(Boolean).map(f => f.startsWith('/') ? relative(p.y, resolve(f)) : f.replace(/^\.\//, ''))
         : null;
+      // Several agents can be mid-edit in one Y. A save that names its author keeps only what that author is
+      // known to have written, plus whatever nobody signed; --only or --all still decides for yourself.
+      const author = flags.who || process.env.XYZ_WHO || null;
+      const authorOnly = Boolean(author && !only && !flags.all);
+      const report = (!only && !flags.all) ? { foreign: [], unsigned: 0 } : null;
+      const splitNote = () => {
+        if (!report?.foreign?.length) return '';
+        const names = report.foreign.map(x => `${x.by}: ${x.file}`).filter((v, i, a) => a.indexOf(v) === i);
+        const list = `${names.slice(0, 6).join(' · ')}${names.length > 6 ? ` (+${names.length - 6} more)` : ''}`;
+        return (author
+          ? `\n  Left unsaved, signed by others: ${list}\n  Keep them too: xyz save "why" --all`
+          : `\n  Also kept files signed by others: ${list}\n  Name who is saving (--who <you>) and a save keeps only your own files`)
+          + (author && report.unsigned ? `\n  ${report.unsigned} file${report.unsigned === 1 ? '' : 's'} kept with yours ${report.unsigned === 1 ? 'carries' : 'carry'} no signature — sign your edits once per agent: xyz touch --hook --who ${author}` : '');
+      };
       let r;
       let learned = '';
       if (flags.learned) {
         try { const { learn } = await import('../src/map.mjs'); learn(p, flags.learned, who()); learned = '\n  Learned note added to the map (Z/MAP.md).'; }
         catch (e) { if (!['EACCES', 'EROFS', 'EPERM'].includes(e.code)) throw e; const { leavePending } = await import('../src/save.mjs'); leavePending(p, { why: '', who: who(), learned: flags.learned }); learned = '\n  Z is not writable from here: the learned note waits in Y for the auto-saver.'; }
       }
-      try { r = save(p, { why, who: who(), only }); }
+      try { r = save(p, { why, who: who(), only, authorOnly, report }); }
       catch (e) {
         if (!['EACCES', 'EROFS', 'EPERM'].includes(e.code)) throw e;
         const { leavePending } = await import('../src/save.mjs');
-        leavePending(p, { why, who: who() });
+        leavePending(p, { why, who: who(), only, authorOnly });
         return out({ pending: true, why }, `Z can't be written from here (a sandbox?), so your note is waiting in Y.\n  The auto-saver turns it into a receipt within 15 minutes: "${why}"`);
       }
-      return out(r, (r ? `Kept: ${r.id} — ${r.title}\n  ${r.changed.length} changed · ${r.added.length} added · ${r.removed.length} removed\n  Undo with: xyz undo ${r.id}` : 'Nothing changed since the last receipt; nothing to keep.') + learned);
+      if (!r && authorOnly && report?.foreign?.length) {
+        const left = report.foreign.map(x => x.file);
+        return out({ kept: false, left }, `Nothing signed by ${author} to keep; ${left.length} unsaved file${left.length === 1 ? '' : 's'} belong${left.length === 1 ? 's' : ''} to other agents.` + splitNote() + learned);
+      }
+      return out(r, (r ? `Kept: ${r.id} — ${r.title}\n  ${r.changed.length} changed · ${r.added.length} added · ${r.removed.length} removed\n  Undo with: xyz undo ${r.id}` : 'Nothing changed since the last receipt; nothing to keep.') + splitNote() + learned);
     }
     case 'receipts': {
       const p = here(null), rs = listReceipts(p.z, Number(rest[0]) || 15);

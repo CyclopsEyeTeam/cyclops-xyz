@@ -205,7 +205,7 @@ export function land(p, l, { why = '', who = l.who, keep = false } = {}) {
     const dirty = touched.filter(rel => !eq(theirs[rel], head?.files?.[rel]) && !eq(theirs[rel], base[rel]));
     if (dirty.length) {
       const { save, lastWriters } = SAVE;
-      const w = lastWriters(p.z, head?.at ?? 0);
+      const w = lastWriters(p.z, head?.at ?? 0, dirty);
       const whos = [...new Set(dirty.map(r => w.get(r) ?? 'someone in Y'))].join(' + ');
       save(p, { kind: 'auto', who: whos, only: dirty, title: `Kept before ${l.id} landed: ${dirty.length} unsaved file${dirty.length === 1 ? '' : 's'} in Y`, why: `unsaved work in files ${l.id} also changed` });
       head = latestSnapshot(p.z);

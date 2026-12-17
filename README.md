@@ -130,7 +130,7 @@ xyz convert ~/Documents/MyWebsite   # a git folder: keeps its story
 | `xyz new <Name>` | Start a project with X, Y and Z (`--at <folder>` to make it somewhere else). |
 | `xyz adopt <folder>` | Bring a folder in where it is. |
 | `xyz convert <folder>` | Bring a git folder in, keeping its last git messages. `--all <folder> --dry-run` previews many. |
-| `xyz save "why"` | Keep how Y is now, with a receipt saying why. `--learned "<tip>"` leaves a line in the map. |
+| `xyz save "why"` | Keep how Y is now, with a receipt saying why. `--who <you>` in a busy Y keeps only your own signed files and leaves the rest unsaved (`--all` keeps everything). `--learned "<tip>"` leaves a line in the map. |
 | `xyz receipts [n]` / `xyz show r-0042` | The latest receipts / one receipt in full. |
 | `xyz undo r-0042` | Reverse just that change (shows what it will do and asks; `--yes` for scripts). |
 | `xyz test [files]` | Run the project's tests side by side; a file unchanged since it last passed counts from the shared buffer (see below). `--remote` runs them on another machine over SSH (or a Boat sandbox). |

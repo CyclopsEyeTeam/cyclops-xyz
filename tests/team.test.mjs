@@ -26,10 +26,106 @@ test('the edit hook signs files, and the auto-saver keeps one receipt per agent'
   const rs = JSON.parse(xyz(root, ['receipts', '--json'], { cwd: y }).out).filter(r => r.kind === 'auto');
   const by = Object.fromEntries(rs.map(r => [r.who, [...r.changed]]));
   assert.deepEqual(by['claude-aaaa'], ['a.txt']); assert.deepEqual(by['claude-bbbb'], ['b.txt']); assert.deepEqual(by['xyz-watch'], ['c.txt']);
+  const watchNote = rs.find(r => r.who === 'xyz-watch').note;
+  assert.match(watchNote, /Signed work kept apart: claude-aaaa, claude-bbbb/); assert.match(watchNote, /carried no edit-hook signature/, 'an auto receipt says which files it only holds for safety');
   const aId = rs.find(r => r.who === 'claude-aaaa').id;
   assert.equal(xyz(root, ['undo', aId, '--yes'], { cwd: y }).code, 0);
   assert.equal(readFileSync(join(y, 'a.txt'), 'utf8'), 'a\n'); assert.equal(readFileSync(join(y, 'b.txt'), 'utf8'), 'B\n');
   assert.equal(hook(root, { tool_input: {} }).status, 0, 'the hook never fails a session');
+});
+
+test('a save that names its author keeps only that author’s work in a busy Y', () => {
+  const { root, y } = project();
+  writeFileSync(join(y, 'a.txt'), 'A\n'); hook(root, { session_id: 'aaaa1111', cwd: y, tool_input: { file_path: join(y, 'a.txt') } });
+  writeFileSync(join(y, 'b.txt'), 'B\n'); // mine, with no edit hook installed
+  assert.match(xyz(root, ['changed'], { cwd: y }).out, /a\.txt\s+— claude-aaaa/);
+  const qoder = { ...process.env, XYZ_WHO: 'qoder' };
+  const s = xyz(root, ['save', 'my part'], { cwd: y, env: qoder });
+  assert.match(s.out, /Kept: r-/, s.out);
+  assert.match(s.out, /Left unsaved, signed by others: claude-aaaa: a\.txt/, s.out);
+  assert.match(s.out, /xyz touch --hook --who qoder/, s.out);
+  const rec = t => JSON.parse(xyz(root, ['receipts', '--json'], { cwd: y }).out).find(r => r.title === t);
+  const mine = rec('my part');
+  assert.deepEqual([...mine.changed, ...mine.added, ...mine.removed], ['b.txt'], 'another agent’s work is not signed into my receipt');
+  assert.equal(readFileSync(join(y, 'a.txt'), 'utf8'), 'A\n', 'the other agent’s file is still there, still unsaved');
+  assert.match(xyz(root, ['changed'], { cwd: y }).out, /~ a\.txt/, 'the other agent’s file stays unsaved after my save');
+  const all = xyz(root, ['save', 'everything', '--all'], { cwd: y, env: qoder });
+  assert.match(all.out, /Kept: r-/, all.out);
+  const swept = rec('everything');
+  assert.ok(swept.changed.includes('a.txt'), '--all keeps the whole tree as before');
+});
+
+test('a save with no author name still keeps the whole tree, and says how to stop it doing that', () => {
+  const { root, y } = project();
+  writeFileSync(join(y, 'a.txt'), 'A\n'); hook(root, { session_id: 'cccc3333', cwd: y, tool_input: { file_path: join(y, 'a.txt') } });
+  const s = xyz(root, ['save', 'anonymous'], { cwd: y, env: { ...process.env, XYZ_WHO: '' } });
+  assert.match(s.out, /Kept: r-/, s.out);
+  assert.match(s.out, /Also kept files signed by others: claude-cccc: a\.txt/, s.out);
+  assert.doesNotMatch(s.out, /Left unsaved/, 'never claim files were left unsaved when they were swept');
+  assert.match(s.out, /Name who is saving/, s.out);
+  const r = JSON.parse(xyz(root, ['receipts', '--json'], { cwd: y }).out).find(x => x.title === 'anonymous');
+  assert.ok(r.changed.includes('a.txt'), 'the old blanket save still happens when nobody is named');
+});
+
+test('a named author also covers the per-session names the edit hook writes', () => {
+  const { root, y } = project();
+  writeFileSync(join(y, 'a.txt'), 'A\n'); hook(root, { session_id: 'ff00ff00', cwd: y, tool_input: { file_path: join(y, 'a.txt') } }, { XYZ_WHO: 'qoder-ff00' });
+  writeFileSync(join(y, 'b.txt'), 'B\n'); hook(root, { session_id: 'aa11aa11', cwd: y, tool_input: { file_path: join(y, 'b.txt') } }, { XYZ_WHO: 'claude-aa11' });
+  const s = xyz(root, ['save', 'my session'], { cwd: y, env: { ...process.env, XYZ_WHO: 'Qoder' } });
+  assert.match(s.out, /Kept: r-/, s.out);
+  assert.match(s.out, /Left unsaved, signed by others: claude-aa11: b\.txt/, s.out);
+  const mine = JSON.parse(xyz(root, ['receipts', '--json'], { cwd: y }).out).find(r => r.title === 'my session');
+  assert.deepEqual([...mine.changed, ...mine.added, ...mine.removed], ['a.txt'], 'qoder-ff00 is the same agent as Qoder');
+});
+
+test('signatures on unsaved files survive another agent’s partial save and land', () => {
+  const { root, y } = project();
+  writeFileSync(join(y, 'a.txt'), 'A\n'); hook(root, { session_id: 'aaaa1111', cwd: y, tool_input: { file_path: join(y, 'a.txt') } });
+  writeFileSync(join(y, 'b.txt'), 'B\n'); hook(root, { session_id: 'bbbb2222', cwd: y, tool_input: { file_path: join(y, 'b.txt') } }, { XYZ_WHO: 'qoder-bbbb' });
+  const s1 = xyz(root, ['save', 'qoder part 1'], { cwd: y, env: { ...process.env, XYZ_WHO: 'Qoder' } });
+  assert.match(s1.out, /Kept: r-/, s1.out);
+  assert.match(xyz(root, ['changed'], { cwd: y }).out, /a\.txt\s+— claude-aaaa/, 'claude-aaaa signature must survive Qoder’s partial save');
+  // Qoder edits a second file and saves again: claude-aaaa’s a.txt must still NOT be swept
+  writeFileSync(join(y, 'c.txt'), 'C\n'); hook(root, { session_id: 'bbbb2222', cwd: y, tool_input: { file_path: join(y, 'c.txt') } }, { XYZ_WHO: 'qoder-bbbb' });
+  const s2 = xyz(root, ['save', 'qoder part 2'], { cwd: y, env: { ...process.env, XYZ_WHO: 'Qoder' } });
+  assert.match(s2.out, /Left unsaved, signed by others: claude-aaaa: a\.txt/, s2.out);
+  const r2 = JSON.parse(xyz(root, ['receipts', '--json'], { cwd: y }).out).find(r => r.title === 'qoder part 2');
+  assert.deepEqual([...r2.changed, ...r2.added, ...r2.removed], ['c.txt']);
+  // Auto-saver also still attributes a.txt to claude-aaaa, not xyz-watch
+  assert.equal(xyz(root, ['watch']).code, 0);
+  const latest = JSON.parse(xyz(root, ['receipts', '--json'], { cwd: y }).out)[0];
+  assert.equal(latest.kind, 'auto');
+  assert.equal(latest.who, 'claude-aaaa');
+  assert.deepEqual(latest.changed, ['a.txt']);
+});
+
+test('two sessions of the same agent (or hyphenated names) stay separate when explicitly named', () => {
+  const { root, y } = project();
+  writeFileSync(join(y, 'a.txt'), 'A\n'); hook(root, { session_id: 'aaaa1111', cwd: y, tool_input: { file_path: join(y, 'a.txt') } });
+  writeFileSync(join(y, 'b.txt'), 'B\n'); hook(root, { session_id: 'bbbb2222', cwd: y, tool_input: { file_path: join(y, 'b.txt') } });
+  const s = xyz(root, ['save', 'only session a', '--who', 'claude-aaaa'], { cwd: y, env: { ...process.env, XYZ_WHO: '' } });
+  assert.match(s.out, /Kept: r-/, s.out);
+  assert.match(s.out, /Left unsaved, signed by others: claude-bbbb: b\.txt/, s.out);
+  const rec = JSON.parse(xyz(root, ['receipts', '--json'], { cwd: y }).out).find(r => r.title === 'only session a');
+  assert.deepEqual([...rec.changed, ...rec.added, ...rec.removed], ['a.txt'], 'claude-aaaa must not sweep claude-bbbb’s file');
+});
+
+test('sandboxed pending save with --who does not sweep another agent’s signed file', async () => {
+  const { chmodSync } = await import('node:fs');
+  const { root, y, z } = project();
+  writeFileSync(join(y, 'a.txt'), 'A\n'); hook(root, { session_id: 'aaaa1111', cwd: y, tool_input: { file_path: join(y, 'a.txt') } });
+  writeFileSync(join(y, 'b.txt'), 'B\n');
+  chmodSync(z, 0o555);
+  const s = xyz(root, ['save', 'codex work', '--who', 'codex'], { cwd: y, env: { ...process.env, XYZ_WHO: '' } });
+  chmodSync(z, 0o755);
+  assert.equal(s.code, 0, s.out);
+  assert.equal(xyz(root, ['watch']).code, 0);
+  const rs = JSON.parse(xyz(root, ['receipts', '--json'], { cwd: y }).out);
+  const codex = rs.find(r => r.who === 'codex');
+  const claude = rs.find(r => r.who === 'claude-aaaa');
+  assert.ok(codex && claude, 'both agents get their own receipt');
+  assert.deepEqual(codex.changed, ['b.txt']);
+  assert.deepEqual(claude.changed, ['a.txt']);
 });
 
 test('promote --saved ships only what is kept, checked on that copy; promote r-NNNN ships that state', () => {
