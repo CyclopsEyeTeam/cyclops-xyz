@@ -123,6 +123,7 @@ xyz convert ~/Documents/MyWebsite   # a git folder: keeps its story
 | `xyz lane "why"` | Your own numbered copy of Y (L1, L2…), so several agents never mix their work. |
 | `xyz land ["why"]` | Inside a lane: merge it into Y in landing order, with one receipt holding only its files. Clashing lines come back to the lane marked. |
 | `xyz lanes` / `xyz drop --yes` | Who is working where / close a lane without landing (kept in Z). |
+| `xyz bench drop <file>` / `grab <slot>` | Pass a report from a lane to the project chat, transiently: the counter lives in `.xyz/bench/`, runs out by chat turns, and `promote` keeps one in Z for good. |
 | `xyz changed` | Every unsaved file in Y and who last edited it. |
 | `xyz promote --saved` / `xyz promote r-0042` | Ship only what is kept (checked on that exact copy) / ship that receipt's state. |
 | `xyz extract [project]` | X, Y and Z in one `.zip`, laid out as a project home: unzip it into `~/XYZ` to bring the project back with its whole memory. Goes to `~/XYZ/exports/` (or `--to <file or folder>`); `--with-live` adds the live version. |
@@ -153,6 +154,7 @@ Each project home (`~/XYZ/<project>/`) has a small `xyz.json`:
 | `services` / `servicesFromX` | systemd user services to restart after a promote or rollback, once they run from `X/current`. |
 | `tryMaxMB` | The largest project `xyz try` will copy into RAM (2048 by default). |
 | `tests` | How `xyz test` finds and runs the test files (below). |
+| `bench` | How long hand-offs sit on the counter: `targeted_ttl_beats`, `team_ttl_beats`, `post_grab_ttl_beats`, `swept_limit`. |
 | `layout` | `"single"` for a project whose folder is X with Y and Z inside (set by `xyz new --single`); absent for the library layout. |
 
 `XYZ_ROOT` moves the list of projects (default `~/XYZ`); `XYZ_RAM` moves the RAM copies.
@@ -225,6 +227,49 @@ matcher `Edit|Write|MultiEdit|NotebookEdit`) signs each edited file, and the aut
 receipt per agent. Other agents with Claude-style hooks work the same way: Qoder CLI takes the same `hooks` block
 in `~/.qoder/settings.json` (SessionStart `xyz arrive --hook`; PostToolUse `xyz touch --hook --who qoder`, matcher
 `Edit|Write|Replace|MultiEdit|NotebookEdit`), and `--who` names whose edits they are. `xyz promote --saved` makes live only what is kept, so nobody's half-done files ship.
+
+### Passing work between agents: the bench
+
+A lane that builds something often has to hand a report to whoever is next — and the next one is usually the
+project chat, reading its prompt with no idea what a background lane just finished. `xyz bench` is that
+hand-off, and it is deliberately temporary: a counter the lanes put things on and the chat reads, which sweeps
+what nobody needed.
+
+```
+xyz bench drop lane-report.md --title "Phase A2 wire check" --from builder --lane phase-a2 --for reviewer
+xyz bench grab kzx --reader reviewer      # the envelope and the body
+xyz bench hud                             # what is on the counter, in three short lines
+xyz bench promote kzx --note "keep this"  # graduation: a receipt in Z, and the slot comes off
+xyz bench tick                            # one beat, when a chat turn finishes
+```
+
+Nothing is dropped into Y (which would make it look like source) or Z (which is forever). Each item is one
+Markdown file in `<project>/.xyz/bench/active/` with a short frontmatter envelope — slot, title, who it came
+from, which lane, who it is for, `ttl_beats`, `read_by`, `pinned`, `announced` — followed by the report itself.
+
+Time is counted in **beats, not seconds**, because a lane finishing at 3 a.m. should not lose its report before
+anyone reads it: only a completed project chat turn ticks the counter. A note aimed at one agent runs out
+quickly once that agent has read it (`post_grab_ttl_beats`, 2 by default); a note for the whole team keeps its
+full countdown so everyone else still gets a turn. `--pin` holds something against the clock, and `swept_limit`
+(15) is how many gone items `swept/` remembers.
+
+It is called without a lock on purpose: there is no `bench.json` for two lanes to overwrite. A new item is
+written in `staging/` and *linked* into `active/` — a name that is somehow taken is refused, not clobbered, and
+the lane tries another slot — and an update renames one finished file over another, so a reader sees the old
+item or the new one, never a half-written one. `xyz bench hud` prints nothing at all when the counter is clear,
+and `xyz arrive` carries those lines into every brief, with `[NEW ON BENCH]` at the top for what a lane put
+there since the last look.
+
+Driving it from a harness is three moves, and no state of its own: put the `hud` lines at the top of each turn
+with `--viewer <name>` so a reader is shown what they have not read, and `--mark-announced` only on a turn that
+runs in sequence — a background loop that reads the counter must not spend the announcement; call `tick` once when
+that turn finishes normally, and not when it was stopped or failed, so a note is still there when the team comes
+back; and offer `drop`, `grab`, `pin` and `promote` as agent tools that pass arguments as a list, never as a shell
+string. Nothing on the counter is required: a clear bench adds no tokens to a turn.
+
+```json
+"bench": { "targeted_ttl_beats": 6, "team_ttl_beats": 5, "post_grab_ttl_beats": 2, "swept_limit": 15 }
+```
 
 ### Light from the first moment
 

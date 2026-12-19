@@ -3,7 +3,7 @@ import { readdirSync, lstatSync, existsSync, readFileSync, statSync } from 'node
 import { join, basename, resolve, relative } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
-import { adopt, aboutFrom, ROOT } from './project.mjs';
+import { adopt, aboutFrom, ROOT, markOf } from './project.mjs';
 
 const NO_DESCEND = new Set(['node_modules', '.git', '.venv', 'venv', '__pycache__', '.cache', '.tmp']);
 const git = (cwd, ...a) => { try { return execFileSync('git', ['-c', 'core.quotepath=off', ...a], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 30000 }).trim(); } catch { return ''; } };
@@ -68,13 +68,13 @@ export function convert(path, { includeOnline = false, who = 'agent', all = null
   if (dryRun) {
     // the same checks as the real thing, and nothing changed
     if (!existsSync(path) || !lstatSync(path).isDirectory()) throw new Error(`${path} is not a folder`);
-    if (existsSync(join(path, '.xyz'))) throw new Error(`${basename(path)} is already in XYZ (home: ${readFileSync(join(path, '.xyz'), 'utf8').trim()})`);
+    if (markOf(path)) throw new Error(`${basename(path)} is already in XYZ (home: ${readFileSync(markOf(path), 'utf8').trim()})`);
     if (existsSync(join(ROOT(), basename(path)))) throw new Error(`a project called ${basename(path)} already exists at ${join(ROOT(), basename(path))}; rename the folder first`);
   }
   if (!existsSync(g)) return dryRun ? { dryRun: true, name: basename(path), path, how: 'adopt (no git here)' } : adopt(path, { who });
   if (!lstatSync(g).isDirectory()) throw new Error(`${basename(path)} is a git worktree link (its history lives elsewhere); convert the main folder instead, or bring this folder in as it is with: xyz adopt ${path}`);
   if (!workingGit(path)) throw new Error(`${basename(path)}/.git is not a working git folder (empty or broken); use: xyz adopt ${path}`);
-  if (existsSync(join(path, '.xyz'))) throw new Error(`${basename(path)} is already in XYZ (home: ${readFileSync(join(path, '.xyz'), 'utf8').trim()})`);
+  if (markOf(path)) throw new Error(`${basename(path)} is already in XYZ (home: ${readFileSync(markOf(path), 'utf8').trim()})`);
   const remote = remoteOf(path);
   if (remote && !includeOnline) throw new Error(`${basename(path)} has an online copy (${remote}); converting would stop it being kept up to date there. Add --include-online to bring it in anyway`);
   const kids = (all ?? findGitFolders(path)).filter(f => f.path !== path && f.path.startsWith(path + '/')).map(f => relative(path, f.path) + '/');
@@ -99,7 +99,7 @@ export function convertAll(root, { dryRun = false, includeOnline = false, who = 
     if (f.kind === 'release-copy') { plan.skipped.push({ path: f.path, reason: 'release copy' }); continue; }
     if (!workingGit(f.path)) { plan.skipped.push({ path: f.path, reason: 'not a working git folder (empty or broken .git)' }); continue; }
     top.push(f.path);
-    if (existsSync(join(f.path, '.xyz'))) { plan.skipped.push({ path: f.path, reason: 'already in XYZ' }); continue; }
+    if (markOf(f.path)) { plan.skipped.push({ path: f.path, reason: 'already in XYZ' }); continue; }
     const remote = remoteOf(f.path);
     if (remote && !includeOnline) { plan.skipped.push({ path: f.path, reason: `online copy: ${remote}` }); continue; }
     plan.convert.push({ name: f.name, path: f.path, sizeMB: sizeMB(f.path), unsaved: gitStory(f.path).unsaved });

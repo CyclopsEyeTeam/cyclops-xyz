@@ -9,6 +9,10 @@ export const ROOT = () => process.env.XYZ_ROOT || join(homedir(), 'XYZ');
 export const DEFAULT_SKIP = ['node_modules', '.git', '.venv', 'venv', '__pycache__', '*.pyc', '.tmp', '*.sqlite', '*.sqlite-*', '*.sqlite3', '*.sqlite3-*', '*.db', '*.db-*', '*-journal', '*.duckdb', '*.duckdb.wal', '*.mdb', '*.ldb', '*.pid', '*.log', '.remember', '.cyclops', '.xyz', '.xyz-pending.jsonl', '.xyz-pending.*', '.DS_Store'];
 export const squash = s => String(s).toLowerCase().replace(/[^a-z0-9]/g, '');
 
+/** The mark XYZ leaves in a folder it works in: a small file holding the project's home.
+ *  A folder called .xyz (a project's bench) is not a mark, and reading it as one would fail on it. */
+export const markOf = d => { try { return lstatSync(join(d, '.xyz')).isFile() ? join(d, '.xyz') : null; } catch { return null; } };
+
 export function readConfig(home) {
   let c = {}; try { c = JSON.parse(readFileSync(join(home, 'xyz.json'), 'utf8')); } catch {}
   return { name: basename(home), deps: [], check: '', services: [], servicesFromX: false, tryMaxMB: 2048, ...c, skip: [...new Set([...DEFAULT_SKIP, ...(c.skip ?? [])])] };
@@ -107,7 +111,7 @@ export function aboutFrom(folder) {
 export function resolveProject(query, cwd = process.cwd()) {
   if (!query) {
     for (let d = resolve(cwd); ; d = dirname(d)) {
-      if (existsSync(join(d, '.xyz'))) return openProject(readFileSync(join(d, '.xyz'), 'utf8').trim());
+      const mark = markOf(d); if (mark) return openProject(readFileSync(mark, 'utf8').trim());
       if (existsSync(join(d, 'xyz.json')) && existsSync(join(d, 'Z'))) return openProject(d);
       if (d === dirname(d)) return null;
     }

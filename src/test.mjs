@@ -71,7 +71,7 @@ const VERSION = 2;
 /** The tree we stand in: the nearest folder with a .xyz file (Y, a lane, or promote's check copy). */
 export function treeRoot(cwd = process.cwd()) {
   for (let d = path.resolve(cwd); ; d = path.dirname(d)) {
-    if (fs.existsSync(path.join(d, '.xyz'))) return d;
+    if (fs.statSync(path.join(d, '.xyz'), { throwIfNoEntry: false })?.isFile()) return d;
     if (d === path.dirname(d)) return null;
   }
 }

@@ -39,6 +39,16 @@ version-control ceremony: never ask them about commits, staging, branches or sav
   `xyz land` refuses until every clash is settled.
 - To make only your lane's work live: `xyz promote` inside the lane (live + your changes, checked on that copy). Land it afterwards so Y has it too.
 - `xyz lanes` shows who is working where. `xyz drop --yes` abandons a lane (its last state stays in Z).
+- To hand work to another agent without touching Y or Z, put it on the **bench**: the transient counter in
+  `<project home>/.xyz/bench/`, no lock and no ceremony. `xyz bench drop <file> --title "..." --from <you>`
+  (or `--body "..."`, plus `--for <who>` and `--ttl <beats>`) leaves a note; `xyz bench grab <slot> --reader <you>`
+  reads one in full; `xyz bench hud [--viewer <you>]` lists what is fresh; `xyz bench pin <slot> [--unpin]` stops
+  or restarts the clock; `xyz bench promote <slot>` seals it into Z so it survives.
+- Notes age by chat turns, not minutes: one beat per completed project-chat round, none for a round that stopped
+  short or failed, and a note aimed at someone keeps two beats more once they have read it. At zero a note is swept,
+  so promote anything worth keeping. `xyz arrive` prints the counter in every brief, and any harness that runs a chat
+  in turns carries it at the top of each turn, where `bench.drop`, `bench.grab`, `bench.pin` and `bench.promote` are
+  agent tools (the tool names live in the harness, the counter lives here). `xyz help bench` has the flags.
 
 **While you work**
 - Work in Y. Edit files normally.

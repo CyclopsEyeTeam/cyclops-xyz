@@ -6,6 +6,7 @@ import { liveInfo } from './view.mjs';
 import { changesNow } from './save.mjs';
 import { laneHere, laneLines } from './lane.mjs';
 import { suiteLines } from './suite.mjs';
+import { benchHud } from './bench.mjs';
 
 export function arriveCli({ query, flags, out, fail }) {
   let p;
@@ -25,8 +26,12 @@ export function arriveCli({ query, flags, out, fail }) {
     if (p.layout === 'single') extra.unshift(`▸ Single project: this folder (${p.home}) is X, the live app; Y/ is where you work, Z/ is memory. You can stay in this folder: every xyz command works from here, and edits go in Y/.`);
     let suite = []; try { suite = suiteLines(p); } catch {}
     if (suite.length) extra.push(`▸ ${suite.join('\n  ')}`);
+    // what the lanes put on the counter since this agent last looked; nothing at all when it is clear
+    let bench = []; try { bench = benchHud(p, { max: 6 }).lines; } catch {}
+    if (bench.length) extra.push(`▸ ${bench.join('\n')}`);
     if (lanes.length) extra.push(`▸ Open lanes (other agents at work)\n${lanes.join('\n')}`);
     extra.push(here ? '' : 'Working alongside other agents? Take your own lane first: xyz lane "what for" — then xyz land when done.');
+    extra.push('Handing work to another agent? `xyz bench drop --title "…" --body "…" --from <you>` leaves a transient note on this project\'s counter (`.xyz/bench`), read with `xyz bench grab <slot>`, aged one beat per completed chat turn, kept in Z by `xyz bench promote`.');
     text = text.replace(/\n\nWhen you finish a piece:/, `\n\n${extra.filter(Boolean).join('\n\n')}\n\nWhen you finish a piece:`);
     return out({ name: p.name, text }, text);
   } catch (e) { if (flags.hook) return; throw e; }

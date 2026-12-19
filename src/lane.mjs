@@ -14,7 +14,7 @@ import { withLock } from './lock.mjs';
 import * as SAVE from './save.mjs';
 const { latestSnapshot, writeSnapshot } = { latestSnapshot: (...a) => SAVE.latestSnapshot(...a), writeSnapshot: (...a) => SAVE.writeSnapshot(...a) };
 import { nextId, writeReceipt } from './receipts.mjs';
-import { openProject } from './project.mjs';
+import { openProject, markOf } from './project.mjs';
 
 const LINKED = ['node_modules', '.venv', 'venv'];
 const slug = s => String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 30) || 'lane';
@@ -29,7 +29,7 @@ export function laneHere(cwd = process.cwd()) {
   for (let d = resolve(cwd); ; d = dirname(d)) {
     const f = join(d, '.xyz-lane');
     if (existsSync(f)) { try { const { home, id } = readJson(f); const p = openProject(home); return { p, lane: getLane(p, id) }; } catch { return null; } }
-    if (existsSync(join(d, '.xyz')) || d === dirname(d)) return null;
+    if (markOf(d) || d === dirname(d)) return null;
   }
 }
 

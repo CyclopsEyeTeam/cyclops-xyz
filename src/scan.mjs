@@ -38,6 +38,9 @@ const gitignoreRules = (y, rel) => {
   try { return existsSync(f) ? makeRules(readFileSync(f, 'utf8').split('\n'), rel) : []; } catch { return []; }
 };
 
+/** A project's own mark is a small file; a folder called .xyz (its bench) is another checkout's nothing. */
+const isMark = f => { try { return lstatSync(f).isFile(); } catch { return false; } };
+
 /** Is this path skipped? Rules are checked in order and the last one that matches wins (like git). */
 export function skipped(rules, rel, isDir) {
   let out = false;
@@ -71,7 +74,7 @@ export function scan(y, z, { skip = [], prev = {}, skipFn = null } = {}) {
       let st; try { st = lstatSync(abs); } catch { unreadable.push(r); keepPrev(r); continue; }
       if (st.isDirectory()) {
         // another checkout or project living inside Y (e.g. an agent's git worktree) is its own thing
-        if (!isSkipped(r, true) && !existsSync(join(abs, '.git')) && !existsSync(join(abs, '.xyz'))) walk(r, rules);
+        if (!isSkipped(r, true) && !existsSync(join(abs, '.git')) && !isMark(join(abs, '.xyz'))) walk(r, rules);
         continue;
       }
       if (isSkipped(r, false)) continue;
