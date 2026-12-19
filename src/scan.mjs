@@ -1,7 +1,11 @@
 // Look at Y: which files are there now (skipping junk and runtime state), and what changed.
 import { readdirSync, lstatSync, readFileSync, readlinkSync, existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, normalize } from 'node:path';
 import { putBlob } from './store.mjs';
+
+/** What no project has in its memory: dependencies, caches, runtime state and XYZ's own working files.
+ *  A project can name any of these back in, by path (`xyz save --only <path>`) or by pattern (`skip: ["!*.log"]`). */
+export const DEFAULT_SKIP = ['node_modules', '.git', '.venv', 'venv', '__pycache__', '*.pyc', '.tmp', '*.sqlite', '*.sqlite-*', '*.sqlite3', '*.sqlite3-*', '*.db', '*.db-*', '*-journal', '*.duckdb', '*.duckdb.wal', '*.mdb', '*.ldb', '*.pid', '*.log', '.remember', '.cyclops', '.xyz', '.xyz-pending.jsonl', '.xyz-pending.*', '.DS_Store'];
 
 /** Glob to regex: * within a segment, ? one char, ** across folders. */
 function globToRe(g) {
@@ -57,6 +61,43 @@ export function skipped(rules, rel, isDir) {
 export function loadSkip(y, skip = []) {
   const rules = [...makeRules(skip), ...gitignoreRules(y, '')];
   return (rel, isDir) => skipped(rules, rel, isDir);
+}
+
+/** Paths naming in would break XYZ, another tool's own state, or reach outside Y — `--only` cannot get them. */
+const NEVER_NAMED = ['.git', '.xyz', '..'];
+export const nameable = rel => {
+  const segs = normalize(String(rel)).split('/').filter(s => s && s !== '.');
+  return segs.length > 0 && !segs.some(s => NEVER_NAMED.includes(s) || s.startsWith('.xyz-pending'));
+};
+
+/** Skip rules that name a recorded path back in: open each folder above it that the base list hides, keep the
+ *  rest of that folder closed, then take the path (a folder, written with a trailing `/`, names what is inside).
+ *  Ordered so a broader rule never outranks a narrower one: depth first, then re-opens after re-hides. */
+export function keepRules(named, base) {
+  const rules = makeRules(base);
+  const hidden = (rel, isDir) => skipped(rules, rel, isDir);
+  const out = [];
+  for (const entry of named) {
+    const isDir = entry.endsWith('/'), rel = normalize(String(entry)).replace(/\/+$/, '');
+    if (!rel || rel === '.' || !nameable(rel)) continue;
+    const parts = rel.split('/');
+    let closed = false;
+    for (let i = 1; i < parts.length; i++) {
+      const a = parts.slice(0, i).join('/');
+      if (closed || hidden(a, true)) { out.push(`!${a}/`, `${a}/*`); closed = true; }
+    }
+    out.push(isDir ? `!${rel}/` : `!${rel}`);
+    if (isDir) out.push(`!${rel}/**`);
+  }
+  const rank = r => { const body = r.replace(/^!/, '').replace(/\/+$/, ''); return [body.split('/').length, r.startsWith('!') ? 1 : 0, r]; };
+  return [...new Set(out)].sort((x, y) => { const a = rank(x), b = rank(y); return a[0] - b[0] || a[1] - b[1] || (a[2] < b[2] ? -1 : a[2] > b[2] ? 1 : 0); });
+}
+
+/** A project's skip list: the defaults, its own `skip`, then whatever it named in. `skipBase` is the first two,
+ *  so naming something in later can be recomputed from settings alone. */
+export function skipOf(c) {
+  const skipBase = [...new Set([...DEFAULT_SKIP, ...(c.skip ?? [])])];
+  return { skipBase, skip: [...skipBase, ...keepRules(c.named ?? [], skipBase)] };
 }
 
 /** Scan Y. Stores new content in Z. prev: last snapshot's files, reused when size+mtime match,

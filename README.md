@@ -131,7 +131,7 @@ xyz convert ~/Documents/MyWebsite   # a git folder: keeps its story
 | `xyz new <Name>` | Start a project with X, Y and Z (`--at <folder>` to make it somewhere else). |
 | `xyz adopt <folder>` | Bring a folder in where it is. |
 | `xyz convert <folder>` | Bring a git folder in, keeping its last git messages. `--all <folder> --dry-run` previews many. |
-| `xyz save "why"` | Keep how Y is now, with a receipt saying why. `--who <you>` in a busy Y keeps only your own signed files and leaves the rest unsaved (`--all` keeps everything). `--learned "<tip>"` leaves a line in the map. |
+| `xyz save "why"` | Keep how Y is now, with a receipt saying why. `--who <you>` in a busy Y keeps only your own signed files and leaves the rest unsaved (`--all` keeps everything). `--only a,b` keeps just those paths — and a path the skip list hides (a log, a database, one file inside `node_modules`) is named in and kept from then on. `--learned "<tip>"` leaves a line in the map. |
 | `xyz receipts [n]` / `xyz show r-0042` | The latest receipts / one receipt in full. |
 | `xyz undo r-0042` | Reverse just that change (shows what it will do and asks; `--yes` for scripts). |
 | `xyz test [files]` | Run the project's tests side by side; a file unchanged since it last passed counts from the shared buffer (see below). `--remote` runs them on another machine over SSH (or a Boat sandbox). |
@@ -148,7 +148,8 @@ Each project home (`~/XYZ/<project>/`) has a small `xyz.json`:
 
 | Setting | Purpose |
 | --- | --- |
-| `skip` | Extra files or folders to leave out. XYZ also reads your `.gitignore` files and always leaves out dependencies, databases, logs and lock files, so an undo never rewinds a running app's data. |
+| `skip` | Extra files or folders to leave out. XYZ also reads your `.gitignore` files and always leaves out dependencies, databases, logs and lock files, so an undo never rewinds a running app's data. Rules are matched in order and the last one wins, so `"skip": ["!*.log"]` takes logs back for a project that wants them. |
+| `named` | Paths named back in despite the skip list — `xyz save "why" --only build/run.log` adds one, and a name ending in `/` keeps everything inside that folder. Kept from then on, by every later save; delete the line to stop keeping it. |
 | `deps` | Folders such as `node_modules` copied into RAM tries and live versions. |
 | `check` | A command that must pass before `xyz promote` (for example `npm test`). |
 | `services` / `servicesFromX` | systemd user services to restart after a promote or rollback, once they run from `X/current`. |

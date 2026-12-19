@@ -27,6 +27,24 @@ test('xyz save --only keeps only the named files and leaves other unsaved work i
   assert.deepEqual(JSON.parse(left.out).map(x => x.file), ['theirs.txt']);
 });
 
+test('xyz save --only names a skipped file in, and every later save keeps it', () => {
+  const { root, folder, home } = adopted({ 'app.js': 'v1\n', 'build/run.log': 'start\n' });
+  const first = JSON.parse(xyz(root, ['save', 'keep the crash log', '--only=build/run.log', '--json'], { cwd: folder }).out);
+  assert.deepEqual([first.added, first.named], [['build/run.log'], ['build/run.log']]);
+  assert.deepEqual(JSON.parse(readFileSync(join(home, 'xyz.json'), 'utf8')).named, ['build/run.log']);
+  writeFileSync(join(folder, 'build/run.log'), 'start\nand more\n');
+  const next = JSON.parse(xyz(root, ['save', 'the log grew', '--json'], { cwd: folder }).out);
+  assert.deepEqual([next.added, next.changed, next.removed], [[], ['build/run.log'], []], 'a named file is not quietly dropped');
+});
+
+test('a folder name keeps what is inside it, and a name that cannot be kept is said out loud', () => {
+  const { root, folder } = adopted({ 'app.js': 'v1\n', 'logs/a.log': 'a\n', 'logs/b.log': 'b\n' });
+  const r = JSON.parse(xyz(root, ['save', 'the logs', '--only=logs,.git/HEAD,logs/gone.log', '--json'], { cwd: folder }).out);
+  assert.deepEqual(r.added, ['logs/a.log', 'logs/b.log']);
+  assert.deepEqual(r.named, ['logs/']);
+  assert.deepEqual(r.naming, { refused: ['.git/HEAD'], missing: ['logs/gone.log'] });
+});
+
 test('xyz diff shows unified line diffs for unsaved Y, receipts, lanes, and --live', () => {
   const { root, folder } = adopted({ 'a.txt': 'hello\nworld\n', 'b.txt': 'one\n' });
   assert.equal(xyz(root, ['promote'], { cwd: folder }).code, 0);

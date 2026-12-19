@@ -4,7 +4,8 @@ import { readdirSync, symlinkSync, chmodSync, writeFileSync, mkdirSync } from 'n
 import { join } from 'node:path';
 import { tmp, tree } from './helpers.mjs';
 import { putBlob, getBlob } from '../src/store.mjs';
-import { loadSkip, scan, diff } from '../src/scan.mjs';
+import { loadSkip, scan, diff, nameable, keepRules, skipOf } from '../src/scan.mjs';
+import { DEFAULT_SKIP } from '../src/project.mjs';
 
 const countStore = z => readdirSync(join(z, 'store')).flatMap(d => readdirSync(join(z, 'store', d))).length;
 
@@ -86,4 +87,34 @@ test('a folder inside Y that is its own git checkout or XYZ project is left out'
   const y = tree(tmp('y-'), { 'a.txt': 'a', '.claude/worktrees/agent-1/.git': 'gitdir: /x', '.claude/worktrees/agent-1/a.txt': 'copy', 'sub/.xyz': '/home', 'sub/b.txt': 'b', 'lib/c.txt': 'c' });
   const { files } = scan(y, tmp('z-'), { skip: [] });
   assert.deepEqual(Object.keys(files).sort(), ['a.txt', 'lib/c.txt']);
+});
+
+test('naming a path in writes rules that open only what they must', () => {
+  assert.deepEqual(keepRules([], []), [], 'nothing named, nothing added to the list');
+  assert.deepEqual(keepRules(['logs/today.log'], []), ['!logs/today.log']);
+  assert.deepEqual(keepRules(['build/'], []), ['!build/', '!build/**']);
+  assert.deepEqual(keepRules(['node_modules/dep/i.js'], DEFAULT_SKIP), [
+    '!node_modules/', 'node_modules/*', '!node_modules/dep/', 'node_modules/dep/*', '!node_modules/dep/i.js',
+  ], 'a hidden folder is opened for one file, and stays closed for everything else');
+});
+
+test('a named path is read past the skip list, as a file or as a whole folder, and keeps being read', () => {
+  const y = tree(tmp('y-'), {
+    'a.js': 'a', 'build/run.log': 'l', 'build/out/app.db': 'b', 'logs/today.log': 't',
+    'node_modules/dep/i.js': 'i', 'node_modules/dep/other.js': 'o',
+  });
+  const skip = named => skipOf({ named }).skip;
+  assert.deepEqual(Object.keys(scan(y, tmp('z-'), { skip: skip([]) }).files).sort(), ['a.js']);
+  assert.deepEqual(Object.keys(scan(y, tmp('z-'), { skip: skip(['logs/today.log']) }).files).sort(), ['a.js', 'logs/today.log']);
+  assert.deepEqual(Object.keys(scan(y, tmp('z-'), { skip: skip(['build/']) }).files).sort(), ['a.js', 'build/out/app.db', 'build/run.log']);
+  assert.deepEqual(Object.keys(scan(y, tmp('z-'), { skip: skip(['node_modules/dep/i.js']) }).files).sort(), ['a.js', 'node_modules/dep/i.js'],
+    'the rest of node_modules stays out');
+});
+
+test('XYZ state and paths outside Y cannot be named in, not even by hand', () => {
+  const y = tree(tmp('y-'), { 'a.js': 'a', '.git/HEAD': 'h', '.xyz/bench/n.md': 'n', '.xyz-pending.jsonl': 'p' });
+  for (const rel of ['.git/HEAD', '.xyz/bench/n.md', '.xyz-pending.jsonl', '../outside/a.js', '.', 'a/../../x']) assert.equal(nameable(rel), false, `${rel} is not nameable`);
+  for (const rel of ['logs/today.log', 'build', './a.js', 'build/../logs/today.log']) assert.equal(nameable(rel), true, `${rel} is nameable`);
+  const { skip } = skipOf({ named: ['.git/HEAD', '.xyz/bench/n.md', '.xyz-pending.jsonl', 'a.js'] });
+  assert.deepEqual(Object.keys(scan(y, tmp('z-'), { skip }).files), ['a.js']);
 });

@@ -59,7 +59,9 @@ version-control ceremony: never ask them about commits, staging, branches or sav
 **When you finish a piece of work**
 - `xyz save "what you did and why, in plain words" --who <your agent name>` (or set `XYZ_WHO`). A save that names
   its author keeps only that author's signed files plus anything nobody signed — another agent's signed work stays
-  unsaved and is named in the output. Add `--all` to keep the whole tree anyway, or `--only=a,b` for named files.
+  unsaved and is named in the output. Add `--all` to keep the whole tree anyway, or `--only=a,b` for named files —
+  a name beats the skip list, so `--only build/run.log` keeps that log from then on (`.git`, `.xyz` and paths
+  outside Y cannot be named in).
   Add `--learned "<one thing about this terrain>"` to leave a line in the map for the next agent.
   One receipt per finished piece is ideal; the auto-saver also keeps changes every 15 minutes, one receipt per signer.
 - If `xyz save` says Z can't be written from where you are (a sandbox), that's fine: your note waits in Y

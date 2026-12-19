@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 // xyz — keep local work as X (live), Y (source) and Z (memory). Run `xyz help`.
-import { readFileSync } from 'node:fs';
-import { resolve, relative } from 'node:path';
+import { readFileSync, existsSync } from 'node:fs';
+import { resolve, relative, normalize } from 'node:path';
 import { resolveProject, adopt, newProject, allHomes, readConfig, openProject } from '../src/project.mjs';
 import { save } from '../src/save.mjs';
+import { nameable } from '../src/scan.mjs';
 import { listReceipts, getReceipt, markdown } from '../src/receipts.mjs';
 import { projectView, projectInfo, listView, listInfo } from '../src/view.mjs';
 
@@ -28,7 +29,7 @@ const HELP = `xyz — keep your work as X (live), Y (source) and Z (memory)
                            --single: one folder made here that is X (live), with Y/ and Z/ inside it
   xyz adopt <folder>       bring a folder in where it is; it becomes Y
   xyz convert <folder>     bring a git folder in, keeping its story    (--dry-run to only look · --all [folder] · --include-online)
-  xyz save "why"           keep how Y is now, with a receipt saying why   (--only a,b: just those files · --who <you> in a busy Y keeps only your own signed files and leaves the rest unsaved · --all: everything unsaved · --learned "<tip>" adds to the map)
+  xyz save "why"           keep how Y is now, with a receipt saying why   (--only a,b: just those files, and a file you name is kept even if skip covers it · --who <you> in a busy Y keeps only your own signed files and leaves the rest unsaved · --all: everything unsaved · --learned "<tip>" adds to the map)
   xyz receipts [n]         the latest receipts
   xyz show <receipt>       one receipt in full                         e.g. xyz show r-0042
   xyz diff [target] [file] unified line diff (unsaved Y, a lane, r-0042, or --live vs live X)
@@ -180,8 +181,14 @@ async function main() {
       const p = here(null), why = rest.join(' ').trim();
       if (!why) fail('say why in a few words: xyz save "fixed the drawing crash"');
       const only = typeof flags.only === 'string'
-        ? flags.only.split(',').map(s => s.trim()).filter(Boolean).map(f => f.startsWith('/') ? relative(p.y, resolve(f)) : f.replace(/^\.\//, ''))
+        ? flags.only.split(',').map(s => s.trim()).filter(Boolean).map(f => normalize(f.startsWith('/') ? relative(p.y, resolve(f)) : f.replace(/^\.\//, '')))
         : null;
+      // Naming a file asks for it past the skip list, so say what the name could not reach — in the text and in the JSON.
+      const refused = only ? only.filter(f => !nameable(f)) : [];
+      const missing = only ? only.filter(f => nameable(f) && !existsSync(resolve(p.y, f))) : [];
+      const namedNote = () => (refused.length ? `\n  Can't be named in (XYZ's own state, or outside Y): ${refused.join(' · ')}` : '')
+        + (missing.length ? `\n  No such file in Y: ${missing.join(' · ')}` : '');
+      const namedJson = () => (refused.length || missing.length) ? { naming: { refused, missing } } : {};
       // Several agents can be mid-edit in one Y. A save that names its author keeps only what that author is
       // known to have written, plus whatever nobody signed; --only or --all still decides for yourself.
       const author = flags.who || process.env.XYZ_WHO || null;
@@ -207,13 +214,13 @@ async function main() {
         if (!['EACCES', 'EROFS', 'EPERM'].includes(e.code)) throw e;
         const { leavePending } = await import('../src/save.mjs');
         leavePending(p, { why, who: who(), only, authorOnly });
-        return out({ pending: true, why }, `Z can't be written from here (a sandbox?), so your note is waiting in Y.\n  The auto-saver turns it into a receipt within 15 minutes: "${why}"`);
+        return out({ pending: true, why, ...namedJson() }, `Z can't be written from here (a sandbox?), so your note is waiting in Y.\n  The auto-saver turns it into a receipt within 15 minutes: "${why}"` + namedNote());
       }
       if (!r && authorOnly && report?.foreign?.length) {
         const left = report.foreign.map(x => x.file);
         return out({ kept: false, left }, `Nothing signed by ${author} to keep; ${left.length} unsaved file${left.length === 1 ? '' : 's'} belong${left.length === 1 ? 's' : ''} to other agents.` + splitNote() + learned);
       }
-      return out(r, (r ? `Kept: ${r.id} — ${r.title}\n  ${r.changed.length} changed · ${r.added.length} added · ${r.removed.length} removed\n  Undo with: xyz undo ${r.id}` : 'Nothing changed since the last receipt; nothing to keep.') + splitNote() + learned);
+      return out(r ? { ...r, ...namedJson() } : r, (r ? `Kept: ${r.id} — ${r.title}\n  ${r.changed.length} changed · ${r.added.length} added · ${r.removed.length} removed\n  Undo with: xyz undo ${r.id}${r.named?.length ? `\n  Named in, kept from now on ("named" in ${p.home}/xyz.json): ${r.named.join(' · ')}` : ''}` : 'Nothing changed since the last receipt; nothing to keep.') + splitNote() + namedNote() + learned);
     }
     case 'receipts': {
       const p = here(null), rs = listReceipts(p.z, Number(rest[0]) || 15);

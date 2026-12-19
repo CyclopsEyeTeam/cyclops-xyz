@@ -1,9 +1,9 @@
 // Snapshots of Y and the receipt that comes with each one.
-import { readFileSync, existsSync, renameSync, unlinkSync, appendFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { readFileSync, existsSync, renameSync, unlinkSync, appendFileSync, lstatSync } from 'node:fs';
+import { join, normalize } from 'node:path';
 import { createHash } from 'node:crypto';
 import { writeAtomic } from './atomic.mjs';
-import { scan, diff } from './scan.mjs';
+import { scan, diff, nameable, skipOf } from './scan.mjs';
 import { withLock } from './lock.mjs';
 import { nextId, writeReceipt } from './receipts.mjs';
 import { learn } from './map.mjs';
@@ -81,6 +81,27 @@ export function changesNow(p) {
   return { last, files, unreadable, ...diff(last?.files ?? {}, files) };
 }
 
+/** Paths a save names that the skip list keeps out of Y's view, recorded in the project's own settings so this
+ *  receipt holds them and every later save keeps holding them. Folders are recorded with a trailing `/`. */
+export function nameIn(p, files, rels) {
+  const want = [];
+  for (const entry of rels) {
+    if (!nameable(entry)) continue;
+    const rel = normalize(String(entry)).replace(/\/+$/, '');
+    if (!rel || rel === '.') continue;
+    if (rel in files || Object.keys(files).some(k => k.startsWith(rel + '/'))) continue;
+    let st; try { st = lstatSync(join(p.y, rel)); } catch { continue; }
+    want.push(st.isDirectory() ? `${rel}/` : rel);
+  }
+  if (!want.length) return [];
+  let c = {}; try { c = JSON.parse(readFileSync(join(p.home, 'xyz.json'), 'utf8')); } catch { return []; }
+  const named = [...new Set([...(c.named ?? []), ...want])];
+  writeAtomic(join(p.home, 'xyz.json'), JSON.stringify({ ...c, named }, null, 2) + '\n');
+  p.config.named = named;
+  Object.assign(p.config, skipOf({ skip: p.config.skipBase ?? p.config.skip, named }));
+  return want;
+}
+
 const titleFor = (kind, why, n) => kind === 'auto' ? `Saved by itself: ${n} file${n === 1 ? '' : 's'}` :
   (String(why || '').split(/\.(?:\s|$)|\n/)[0].trim().slice(0, 70) || 'Saved');
 
@@ -138,7 +159,9 @@ export function save(p, { why = '', who = 'agent', kind = 'save', title = null, 
         pending.done();
       }
     }
-    const c = changesNow(p);
+    let c = changesNow(p);
+    const namedIn = only?.length ? nameIn(p, c.files, only) : [];
+    if (namedIn.length) c = changesNow(p);
     const dirty = [...c.added, ...c.changed, ...c.removed];
     if (kind === 'auto' && !only && !force) {
       // one receipt per agent, by who last edited each file, so one agent's work can be undone alone
@@ -167,8 +190,16 @@ export function save(p, { why = '', who = 'agent', kind = 'save', title = null, 
     }
     let files = c.files, d = c;
     if (only) {
-      const want = new Set(only); files = { ...(c.last?.files ?? {}) };
-      for (const rel of want) { if (rel in c.files) files[rel] = c.files[rel]; else delete files[rel]; }
+      const want = [...new Set(only.filter(nameable).map(r => normalize(String(r))))]; files = { ...(c.last?.files ?? {}) };
+      // A name is a file or a whole folder: a folder keeps everything the scan can see inside it, and a name
+      // that is gone takes whatever the last snapshot held under it out too.
+      for (const rel of want) {
+        if (rel in c.files) { files[rel] = c.files[rel]; continue; }
+        const kids = Object.keys(c.files).filter(r => r.startsWith(rel + '/'));
+        if (kids.length) { for (const k of kids) files[k] = c.files[k]; continue; }
+        delete files[rel];
+        for (const k of Object.keys(files)) if (k.startsWith(rel + '/')) delete files[k];
+      }
       d = diff(c.last?.files ?? {}, files);
     }
     const n = d.added.length + d.removed.length + d.changed.length;
@@ -179,6 +210,7 @@ export function save(p, { why = '', who = 'agent', kind = 'save', title = null, 
       id: nextId(p.z), kind, who, at, title: title ?? titleFor(kind, why, n), why: why || null,
       snapshot, before: c.last?.id ?? null, added: d.added, removed: d.removed, changed: d.changed,
       unreadable: c.unreadable.length ? c.unreadable : undefined, note: note ?? undefined, ...extra,
+      ...(namedIn.length ? { named: namedIn } : {}),
     });
   });
 }

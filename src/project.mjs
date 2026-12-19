@@ -3,10 +3,11 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, realpath
 import { join, basename, dirname, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { writeAtomic } from './atomic.mjs';
+import { skipOf } from './scan.mjs';
 import { save } from './save.mjs';
 
 export const ROOT = () => process.env.XYZ_ROOT || join(homedir(), 'XYZ');
-export const DEFAULT_SKIP = ['node_modules', '.git', '.venv', 'venv', '__pycache__', '*.pyc', '.tmp', '*.sqlite', '*.sqlite-*', '*.sqlite3', '*.sqlite3-*', '*.db', '*.db-*', '*-journal', '*.duckdb', '*.duckdb.wal', '*.mdb', '*.ldb', '*.pid', '*.log', '.remember', '.cyclops', '.xyz', '.xyz-pending.jsonl', '.xyz-pending.*', '.DS_Store'];
+export { DEFAULT_SKIP } from './scan.mjs';
 export const squash = s => String(s).toLowerCase().replace(/[^a-z0-9]/g, '');
 
 /** The mark XYZ leaves in a folder it works in: a small file holding the project's home.
@@ -15,7 +16,7 @@ export const markOf = d => { try { return lstatSync(join(d, '.xyz')).isFile() ? 
 
 export function readConfig(home) {
   let c = {}; try { c = JSON.parse(readFileSync(join(home, 'xyz.json'), 'utf8')); } catch {}
-  return { name: basename(home), deps: [], check: '', services: [], servicesFromX: false, tryMaxMB: 2048, ...c, skip: [...new Set([...DEFAULT_SKIP, ...(c.skip ?? [])])] };
+  return { name: basename(home), deps: [], check: '', services: [], servicesFromX: false, tryMaxMB: 2048, ...c, ...skipOf(c) };
 }
 
 export function openProject(home) {
