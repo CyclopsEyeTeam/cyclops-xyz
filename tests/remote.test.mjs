@@ -112,3 +112,51 @@ test('split: localOnly files run here while the rest run on an SSH host; togethe
   assert.deepEqual(JSON.parse(readFileSync(join(home, 'Z', 'tests', 'last.json'), 'utf8')).failedFiles, ['tests/b.test.mjs']);
   assert.match(xyz(root, ['test', '--remote=not a host'], { cwd: y, env: boat.env }).out, /not a server name/);
 });
+
+test('whenBusy alone: a busy machine sends the alone re-judge to the Boat instead of waiting', () => {
+  const { root, y, home } = project({ remote: { boat: 'bx_fake', whenBusy: true } });
+  const boat = fakeBoat();
+  // Seed a prior passing whole-suite run on the Boat so last.json already exists there (must not shadow last-partial.json).
+  let r = xyz(root, ['test', '--remote=bx_fake'], { cwd: y, env: boat.env });
+  assert.equal(r.code, 0, r.out);
+
+  // Now make a.test.mjs fail (with 2 tests so we also verify remote test counts aren't hardcoded to 1).
+  writeFileSync(join(y, 'tests', 'a.test.mjs'),
+    "import { test } from 'node:test'; import assert from 'node:assert';\ntest('a1', () => assert.ok(true));\ntest('a2', () => assert.ok(false));\n");
+  age(y);
+  r = xyz(root, ['test', '--jobs', '2'], { cwd: y, env: { ...boat.env, XYZ_TEST_LOAD: '100', XYZ_TEST_QUIET_WAIT_S: '1' } });
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /machine busy.*sending alone re-judge to Boat bx_fake/, r.out);
+  assert.doesNotMatch(r.out, /^#   waiting for the machine to quieten/m, r.out);
+  assert.match(r.out, /FAIL tests\/a\.test\.mjs \(remote Boat bx_fake/, r.out);
+  const failedLast = JSON.parse(readFileSync(join(home, 'Z', 'tests', 'last.json'), 'utf8'));
+  assert.equal(failedLast.passed, false);
+  assert.deepEqual(failedLast.failedFiles, ['tests/a.test.mjs']);
+  assert.equal(failedLast.tests, 3);
+
+  // A load-sensitive test that fails here under high load but passes on the Boat (where XYZ_TEST_LOAD is unset).
+  writeFileSync(join(y, 'tests', 'a.test.mjs'),
+    "import { test } from 'node:test'; import assert from 'node:assert';\n" +
+    "test('a1', () => assert.ok(Number(process.env.XYZ_TEST_LOAD || 0) < 50));\n" +
+    "test('a2', () => assert.ok(true));\n");
+  age(y);
+  r = xyz(root, ['test', '--jobs', '2'], { cwd: y, env: { ...boat.env, XYZ_TEST_LOAD: '100', XYZ_TEST_QUIET_WAIT_S: '1' } });
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /PASS tests\/a\.test\.mjs \(remote Boat bx_fake\)/, r.out);
+  const passedLast = JSON.parse(readFileSync(join(home, 'Z', 'tests', 'last.json'), 'utf8'));
+  assert.equal(passedLast.passed, true);
+  assert.equal(passedLast.tests, 3);
+  assert.equal(passedLast.pass, 3);
+  assert.equal(passedLast.passedOnlyAlone, 1);
+});
+
+test('whenBusy alone: localOnly files stay local even when the machine is busy', () => {
+  const { root, y } = project({ remote: { boat: 'bx_fake', whenBusy: true, localOnly: ['tests/a.test.mjs'] } });
+  writeFileSync(join(y, 'tests', 'a.test.mjs'), "import { test } from 'node:test'; import assert from 'node:assert';\ntest('a', () => assert.ok(false));\n");
+  age(y);
+  const boat = fakeBoat();
+  const r = xyz(root, ['test', '--jobs', '2'], { cwd: y, env: { ...boat.env, XYZ_TEST_LOAD: '100', XYZ_TEST_QUIET_WAIT_S: '0' } });
+  assert.equal(r.code, 1, r.out);
+  assert.doesNotMatch(r.out, /sending alone re-judge to Boat bx_fake/, r.out);
+  assert.match(r.out, /waiting for the machine to quieten/, r.out);
+});

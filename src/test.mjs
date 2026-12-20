@@ -58,7 +58,7 @@ import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { RECORDER_IMPORT, RECORDER_URL } from './footprint.mjs';
 import { takeTurn, queueNow } from './queue.mjs';
-import { remoteAsked, remoteWhenBusy, runRemote, localOnlyOf } from './remote.mjs';
+import { remoteAsked, remoteWhenBusy, runRemote, localOnlyOf, targetOf } from './remote.mjs';
 import { scan, diff as diffTrees } from './scan.mjs';
 import { latestSnapshot, loadSnapshot } from './save.mjs';
 import { packArchive, FLAGS } from './xyz-archive.mjs';
@@ -315,8 +315,6 @@ function readFootprint(file, toKey, extra = '') {
 
 // The latest whole-suite run, for `xyz arrive` / `xyz lanes` and the next agent. Best effort: a run never fails over it.
 function writeStatus(s, who, result, remote = false) {
-  // Only whole-suite runs: a spot check of two files must never read as "the suite passed".
-  if (!sameFiles(s.files, s.all)) return;
   let lane = null;
   try { lane = JSON.parse(fs.readFileSync(path.join(s.root, '.xyz-lane'), 'utf8')); } catch { /* not a lane */ }
   let laneWho = null;
@@ -330,8 +328,13 @@ function writeStatus(s, who, result, remote = false) {
     fs.mkdirSync(s.status, { recursive: true });
     // A remote run has its own file: a machine without this one's paths or tools must not repaint the suite here as
     // failed (or passed). Its promote checks still count as the promote check.
-    const names = remote ? ['last-remote.json'] : ['last.json'];
-    if (tree === 'check') names.push('last-check.json');
+    // Whole-suite runs write last.json (local) or last-remote.json (remote); partial runs (spot checks, alone
+    // re-judges) write last-partial.json so the caller can still read the result without overwriting the suite.
+    const isWhole = sameFiles(s.files, s.all);
+    const names = isWhole
+      ? (remote ? ['last-remote.json'] : ['last.json'])
+      : ['last-partial.json'];
+    if (isWhole && tree === 'check') names.push('last-check.json');
     for (const name of names) {
       const tmp = path.join(s.status, `${name}.${process.pid}.tmp`);
       fs.writeFileSync(tmp, JSON.stringify(status, null, 2) + '\n');
@@ -367,6 +370,21 @@ async function waitForQuiet(say) {
   while (load() >= CORES && Date.now() - t0 < maxMs) await new Promise(r => setTimeout(r, Math.min(3000, maxMs)));
   const waited = Math.round((Date.now() - t0) / 1000);
   return load() < CORES ? `waited ${waited}s for quiet` : `still busy after ${waited}s (${loadText()}), ran anyway`;
+}
+// When the machine is busy and a remote is configured, send the alone re-judge there instead of waiting.
+// Returns the target if we should go remote, null otherwise.
+function remoteForAlone(p, flags, file) {
+  if (flags.local || process.env.XYZ_TEST_REMOTE === '0' || process.env.XYZ_TEST_REMOTE === 'false') return null;
+  if (load() < CORES) return null;
+  if (file && matchAny(file, localOnlyOf(p))) return null;
+  const r = p.config.tests?.remote ?? {};
+  const name = r.boat || r.host || null;
+  if (!name) return null;
+  const t = targetOf(name);
+  if (!t) return null;
+  // Only when the project explicitly opts in (whenBusy or whenBusyAlone)
+  if (!r.whenBusy && !r.whenBusyAlone) return null;
+  return t;
 }
 
 /** Relative paths changed in this tree (lane vs base, or Y vs live X / last save). */
@@ -596,6 +614,42 @@ async function runSuite(s, { p, flags, who, fail }) {
   process.on('SIGHUP', onSignal); // a remote run whose connection dropped
 
   const runAlone = async (task) => {
+    // When the machine is busy and a remote is configured, send the alone re-judge there instead of waiting.
+    const aloneTarget = remoteForAlone(p, flags, task.file);
+    if (aloneTarget) {
+      say(`#   ${task.file}: machine busy (${loadText()}); sending alone re-judge to ${aloneTarget.label}`);
+      // whole: false + full: true + jobs: 1 so this single file runs fresh and alone on the remote (no redundant retry)
+      const r = await runRemote({ ...s, files: [task.file], full: true, jobs: 1, jobsAsked: true }, { p, target: aloneTarget, who, whole: false, prefix: `[${aloneTarget.label}] ` });
+      if (r && r.status) {
+        const remoteResult = r.status;
+        const passed = r.code === 0 && !!remoteResult.passed && !remoteResult.failedFiles?.includes(task.file);
+        const summary = {
+          tests: remoteResult.tests || 1,
+          pass: passed ? (remoteResult.pass ?? remoteResult.tests ?? 1) : (remoteResult.pass || 0),
+          fail: passed ? 0 : (remoteResult.fail || 1),
+          skipped: 0,
+          todo: 0,
+        };
+        if (!passed) {
+          task.secondTry = true;
+          // Don't retry again locally; record the failure
+          mine.entries[task.file] = null; mine.dropped[task.file] = Date.now();
+          results.set(task.file, { ok: false, summary, output: '/dev/null', load: Number(load().toFixed(1)), remote: aloneTarget.label });
+          say(`FAIL ${task.file} (remote ${aloneTarget.label}; ${loadText()})`);
+          if (s.bail) halted = true;
+          progress();
+        } else {
+          const loadSensitive = !!task.failedTogether;
+          if (loadSensitive) mine.alone[task.file] = true;
+          results.set(task.file, { ok: true, summary, loadSensitive, load: Number(load().toFixed(1)), remote: aloneTarget.label });
+          say(`PASS ${task.file} (remote ${aloneTarget.label})`);
+          progress();
+        }
+        return;
+      }
+      // Remote failed; fall back to local wait
+      say(`#   ${aloneTarget.label} couldn't be reached; falling back to local wait`);
+    }
     task.quiet = await waitForQuiet(say);
     if (halted) return;
     const run = runFile(s, task.file, work, ++index);

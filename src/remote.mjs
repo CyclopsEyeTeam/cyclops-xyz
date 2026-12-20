@@ -156,10 +156,13 @@ export async function runRemote(s, { p, target: t, who, whole, localOnly = [], p
       `"$N" "$R/xyz/bin/xyz.mjs" unpack "$H/incoming/${id}.xyz" --to "$H/incoming/${id}-pkg" --no-verify >/dev/null && mv "$H/incoming/${id}-pkg/Y" "$IN" && rm -rf "$H/incoming/${id}-pkg" "$H/incoming/${id}.xyz"`,
     ] : []),
     `mkdir -p "$R/scratch"; printf '%s\\n' "$H" > "$IN/.xyz"; cd "$IN" || exit 0`,
+    ...(whole ? [] : [`rm -f "$H/Z/tests/last-partial.json"`]),
     `echo ${MARK}start`,
-    `env -u XYZ_TEST_REMOTE -u XYZ_TEST_REMOTE_FALLBACK -u XYZ_VERSION -u XYZ_IN_TURN -u XYZ_CHECK_COPY -u XYZ_HOME -u XYZ_Y -u XYZ_TEST_SCOPED PATH="$R/bin:$PATH" XYZ_ROOT="$R/projects" XYZ_TEST_SCRATCH="$R/scratch" XYZ_WHO=${q(who || 'agent')} "$N" "$R/xyz/bin/xyz.mjs" ${args.map(q).join(' ')}`,
+    `env -u XYZ_TEST_REMOTE -u XYZ_TEST_REMOTE_FALLBACK -u XYZ_VERSION -u XYZ_IN_TURN -u XYZ_CHECK_COPY -u XYZ_HOME -u XYZ_Y -u XYZ_TEST_SCOPED -u XYZ_TEST_LOAD -u XYZ_TEST_QUIET_WAIT_S PATH="$R/bin:$PATH" XYZ_ROOT="$R/projects" XYZ_TEST_SCRATCH="$R/scratch" XYZ_WHO=${q(who || 'agent')} "$N" "$R/xyz/bin/xyz.mjs" ${args.map(q).join(' ')}`,
     `rc=$?`,
-    whole ? `[ -f "$H/Z/tests/last.json" ] && printf '${MARK}status %s\\n' "$(tr -d '\\n' < "$H/Z/tests/last.json")"` : ':',
+    whole
+      ? `[ -f "$H/Z/tests/last.json" ] && printf '${MARK}status %s\\n' "$(tr -d '\\n' < "$H/Z/tests/last.json")"`
+      : `if [ -f "$H/Z/tests/last-partial.json" ]; then printf '${MARK}status %s\\n' "$(tr -d '\\n' < "$H/Z/tests/last-partial.json")"; elif [ -f "$H/Z/tests/last.json" ]; then printf '${MARK}status %s\\n' "$(tr -d '\\n' < "$H/Z/tests/last.json")"; fi`,
     `rm -rf "$H/Y.old"; mv "$H/Y" "$H/Y.old" 2>/dev/null; mv "$IN" "$H/Y" && rm -rf "$H/Y.old"`,
     `echo ${MARK}exit $rc`,
   ].join('\n');
