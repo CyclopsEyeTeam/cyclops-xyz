@@ -151,7 +151,7 @@ Each project home (`~/XYZ/<project>/`) has a small `xyz.json`:
 | `skip` | Extra files or folders to leave out. XYZ also reads your `.gitignore` files and always leaves out dependencies, databases, logs and lock files, so an undo never rewinds a running app's data. Rules are matched in order and the last one wins, so `"skip": ["!*.log"]` takes logs back for a project that wants them. |
 | `named` | Paths named back in despite the skip list — `xyz save "why" --only build/run.log` adds one, and a name ending in `/` keeps everything inside that folder. Kept from then on, by every later save; delete the line to stop keeping it. |
 | `deps` | Folders such as `node_modules` copied into RAM tries and live versions. |
-| `check` | A command that must pass before `xyz promote` (for example `npm test`). |
+| `check` | A command that must pass before `xyz promote` (for example `npm test`). A green whole-suite `xyz test` on exactly the content being promoted stands in for it when the check is that suite (see below). |
 | `services` / `servicesFromX` | systemd user services to restart after a promote or rollback, once they run from `X/current`. |
 | `tryMaxMB` | The largest project `xyz try` will copy into RAM (2048 by default). |
 | `tests` | How `xyz test` finds and runs the test files (below). |
@@ -222,6 +222,15 @@ refuses (it would take it back out of X) and says which lane to land first.
 
 Promote checks and whole-suite `xyz test` runs take turns: one full check per project at a time, in the order
 they asked. A waiting one says whose check it is waiting for, and the test buffer makes the next check quick.
+
+A green whole-suite `xyz test` also leaves a confirmation: the content hash of the exact tree it passed on
+(recorded only when the tree held still from start to finish), with the run's setup salt. When `xyz promote`
+is about to ship exactly that content, the confirmation stands in for the check and the suite doesn't run a
+second time — the receipt says so honestly. It stands in only when the check is that suite: a plain
+`xyz test …` command, or a wrapper the project vouches for with `"tests": { "confirmsCheck": true }` in
+xyz.json. Any other check still runs (with a hint that a matching pass exists). The confirmation ages out
+with the buffer's own `maxAgeHours` (default 24), a changed setup (salt) invalidates it, and `xyz promote
+--recheck` runs the check anyway. One changed file after the test, and the check runs as before.
 
 Agents that edit Y directly can still be told apart: a Claude Code PostToolUse hook (`xyz touch --hook`,
 matcher `Edit|Write|MultiEdit|NotebookEdit`) signs each edited file, and the auto-saver then keeps one

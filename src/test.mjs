@@ -18,6 +18,8 @@
 //                                               (any language, every process; needs strace, ~10–30% slower) or "none"
 //                                               (no buffer: just side by side, fresh state each, failures judged alone)
 //     "jobs": 6, "maxAgeHours": 24, "memoryMax": "20G",
+//     "confirmsCheck": true,                    a green whole run on exactly the promoted content stands in for
+//                                               the project's check (use when the check wraps this same suite)
 //     "remote": { "host": "me@server", "whenBusy": true, "localOnly": ["tests/gui-*.test.mjs"] }
 //                                               another machine over SSH ("boat": "bx_…" for a Boat sandbox); see below
 //   }
@@ -43,7 +45,8 @@
 // - A file that fails beside others runs again alone; if it passes alone it is counted as passed and runs alone from
 //   then on (load-sensitive). With --bail, nothing new starts after a file fails alone.
 // - The latest whole-suite run goes to Z/tests/last.json (and last-check.json for promote's check), which `xyz arrive`
-//   and `xyz lanes` show.
+//   and `xyz lanes` show. A green whole run on a tree that held still also records the tree's content hash and salt:
+//   promote of exactly that content can stand on it instead of running the suite again (suitePass in src/live.mjs).
 // - --full (or XYZ_TEST_FULL=1) ignores the buffer and refills it.
 // - It shares the machine: with no --jobs/XYZ_TEST_JOBS it decides before every file how many may run (cores minus the
 //   load that isn't its own), waits (up
@@ -59,7 +62,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { RECORDER_IMPORT, RECORDER_URL } from './footprint.mjs';
 import { takeTurn, queueNow } from './queue.mjs';
 import { remoteAsked, remoteWhenBusy, runRemote, localOnlyOf, targetOf } from './remote.mjs';
-import { scan, diff as diffTrees } from './scan.mjs';
+import { scan, diff as diffTrees, treeHash } from './scan.mjs';
 import { latestSnapshot, loadSnapshot } from './save.mjs';
 import { packArchive, FLAGS } from './xyz-archive.mjs';
 import { LOADER_URL, LOADER_IMPORT } from './xyz-loader.mjs';
@@ -178,6 +181,18 @@ function saltOf(s) {
   for (const f of s.c.salt ?? []) { try { parts.push(f + ':' + sha(fs.readFileSync(path.join(s.root, f)))); } catch { parts.push(f + ':-'); } }
   for (const k of [...(s.c.saltEnv ?? []), 'TZ', 'LANG', 'LC_ALL']) parts.push(k + '=' + (process.env[k] ?? ''));
   return sha(parts.join('\n'));
+}
+
+/** The salt a run in this tree uses: promote recomputes it before trusting a recorded whole-suite pass. */
+export function testSalt(p, root) {
+  const c = p.config.tests ?? {};
+  return saltOf({ c, root, recorder: c.recorder ?? 'node' });
+}
+
+// The tree's content identity for a confirmation: XYZ's own markers (.xyz-lane, .xyz-version) are not project
+// content, so a pass in a lane or a check copy can vouch for the same content in Y or in what promote ships.
+function treeNow(p, root) {
+  return treeHash(scan(root, p.z, { skip: [...(p.config.skip ?? []), '.xyz-lane', '.xyz-version'], prev: latestSnapshot(p.z)?.files ?? {} }).files);
 }
 
 // --- the buffer ---------------------------------------------------------------------------------------------------------
@@ -321,16 +336,24 @@ function writeStatus(s, who, result, remote = false) {
   if (lane?.id) { try { laneWho = JSON.parse(fs.readFileSync(path.join(s.p.z, 'lanes', lane.id, 'lane.json'), 'utf8')).who; } catch { /* unknown */ } }
   // Where we stand decides, not only an inherited variable: a project's own tests can run xyz inside a check.
   const tree = lane?.id ? `lane ${lane.id}` : s.root === s.p.y ? 'Y' : process.env.XYZ_CHECK_COPY ? 'check' : s.root;
+  const isWhole = sameFiles(s.files, s.all);
   const status = remote
     ? { ...result, who: who || laneWho || result.who || null, version: process.env.XYZ_VERSION || null, tree }
     : { at: new Date().toISOString(), who: who || laneWho || null, version: process.env.XYZ_VERSION || null, tree, full: s.full, ...result };
+  // A green whole run on a tree that held still from start to finish is a confirmation: a later promote of
+  // exactly this content can stand on it instead of running the suite again. Best effort, like the status itself.
+  if (!remote && isWhole && result.passed && !result.interrupted && s.treeAtStart) {
+    try {
+      const now = treeNow(s.p, s.root);
+      if (now === s.treeAtStart) { status.treeHash = now; status.salt = testSalt(s.p, s.root); }
+    } catch { /* the confirmation is a bonus, never a reason to fail a run */ }
+  }
   try {
     fs.mkdirSync(s.status, { recursive: true });
     // A remote run has its own file: a machine without this one's paths or tools must not repaint the suite here as
     // failed (or passed). Its promote checks still count as the promote check.
     // Whole-suite runs write last.json (local) or last-remote.json (remote); partial runs (spot checks, alone
     // re-judges) write last-partial.json so the caller can still read the result without overwriting the suite.
-    const isWhole = sameFiles(s.files, s.all);
     const names = isWhole
       ? (remote ? ['last-remote.json'] : ['last.json'])
       : ['last-partial.json'];
@@ -432,6 +455,10 @@ export async function testCli({ p, rest, flags, who, fail }) {
   // one full suite at a time per project (a promote's own check already holds the turn); spot checks don't wait
   // XYZ_VERSION is set only for a promote's own check, which already holds the turn
   const whole = sameFiles(s.files, s.all);
+  // The tree's content identity before anything runs: the pass only vouches for a tree that held still throughout.
+  if (whole) {
+    try { s.treeAtStart = treeNow(p, root); } catch { /* best effort */ }
+  }
   // Remote when asked (--remote, XYZ_TEST_REMOTE), or when the queue here is busy and the project says whenBusy
   // (a promote's check sets XYZ_TEST_REMOTE itself when it went there instead of waiting).
   let target = remoteAsked(p, flags, fail);

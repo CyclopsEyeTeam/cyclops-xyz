@@ -4,7 +4,8 @@ import { join, basename, dirname } from 'node:path';
 import { spawnSync, execFileSync } from 'node:child_process';
 import { withLock } from './lock.mjs';
 import { save, latestSnapshot, loadSnapshot, writeSnapshot } from './save.mjs';
-import { diff } from './scan.mjs';
+import { diff, treeHash } from './scan.mjs';
+import { testSalt } from './test.mjs';
 import * as LANE from './lane.mjs';
 import { getReceipt } from './receipts.mjs';
 import { getBlob } from './store.mjs';
@@ -54,13 +55,39 @@ function matchGlob(rel, pat) {
   return new RegExp(`^${re}$`).test(rel);
 }
 
+// A green whole-suite xyz test on exactly this content, fresh under the buffer's own max age and with the same
+// setup (salt). It stands in for the check only when the check IS that suite: a plain `xyz test …` command, or the
+// project says tests.confirmsCheck (its wrapper does the same run). Anything else still runs, with a hint.
+function suitePass(p, files, activeCheck) {
+  const c = p.config.tests ?? {};
+  const want = treeHash(files);
+  const salt = testSalt(p, p.y);
+  const maxAgeMs = (Number(c.maxAgeHours) > 0 ? Number(c.maxAgeHours) : 24) * 3600_000;
+  let best = null;
+  for (const name of ['last.json', 'last-check.json']) {
+    let st; try { st = JSON.parse(readFileSync(join(p.z, 'tests', name), 'utf8')); } catch { continue; }
+    if (!st.passed || st.interrupted || st.treeHash !== want) continue;
+    const at = Date.parse(st.at);
+    if (!(at > 0) || Date.now() - at > maxAgeMs) continue;
+    // A split pass ran partly on the project's configured test server; that machine's env is the project's own choice.
+    if (st.salt !== salt && !(st.where && c.remote)) continue;
+    if (!best || at > best.at) best = { at, st };
+  }
+  if (!best) return null;
+  const mins = Math.max(0, Math.round((Date.now() - best.at) / 60000));
+  const ago = mins < 60 ? `${mins} min ago` : `${(mins / 60).toFixed(1)} h ago`;
+  const standsIn = c.confirmsCheck === true || (/^[ \t]*xyz test\b[^;&|>$`()]*$/.test(activeCheck) && !/[\n\r]/.test(activeCheck));
+  return { standsIn, note: `${best.st.who || 'someone'}, ${ago}, ${best.st.tests ?? '?'} tests${best.st.where ? `, ${best.st.where}` : ''}` };
+}
+
 /** saved: promote what is already kept (no sweep of Y, so other agents' unsaved work never ships),
  *  and run the check on that exact copy instead of on Y. from: a receipt id whose snapshot to promote.
  *  skipCheck: skip p.config.check (recorded honestly in the receipt). Also skipped automatically when
- *  p.config.skipCheckOnly globs match every file changed vs current live X.
+ *  p.config.skipCheckOnly globs match every file changed vs current live X, or when a green whole-suite
+ *  xyz test already passed on exactly this content (recheck forces the check anyway).
  *  The project lock is held only to pick what to promote and to switch X — never during the check, which
  *  can take a long time — so other agents can keep saving and landing meanwhile. */
-export function promote(p, { who = 'agent', saved = false, from = null, lane = null, force = false, skipCheck = false, checkCmd = null } = {}) {
+export function promote(p, { who = 'agent', saved = false, from = null, lane = null, force = false, skipCheck = false, checkCmd = null, recheck = false } = {}) {
   const exact = saved || from || lane;
   let laneInfo = null, baseLabel = null, liveFiles = null;
   const snap = withLock(p.z, () => {
@@ -88,8 +115,12 @@ export function promote(p, { who = 'agent', saved = false, from = null, lane = n
   const skipPats = [p.config.skipCheckOnly ?? []].flat().filter(Boolean);
   const autoSkip = !skipCheck && !checkCmd && skipPats.length > 0 && changedVsLive.length > 0 && changedVsLive.every(rel => skipPats.some(pat => matchGlob(rel, pat)));
   const activeCheck = checkCmd || p.config.check || null;
-  const runCheck = !!activeCheck && !skipCheck && !autoSkip;
-  const checkNote = skipCheck ? '; check skipped (--no-check)' : checkCmd ? `; check: ${checkCmd}` : autoSkip ? `; check skipped (only ${changedVsLive.length} skipCheckOnly file${changedVsLive.length === 1 ? '' : 's'} changed)` : '';
+  const suite = !skipCheck && !checkCmd && !recheck && activeCheck ? suitePass(p, snap.files, activeCheck) : null;
+  const confirmed = suite?.standsIn ? suite : null;
+  if (suite && !suite.standsIn) console.error(`xyz: the full suite passed on exactly this tree (${suite.note}); the check still runs because it may do more than xyz test — set "tests": {"confirmsCheck": true} if it is that suite`);
+  if (confirmed) console.error(`xyz: the full suite already passed on exactly this tree (${confirmed.note}); skipping the check — --recheck to run it anyway`);
+  const runCheck = !!activeCheck && !skipCheck && !autoSkip && !confirmed;
+  const checkNote = skipCheck ? '; check skipped (--no-check)' : checkCmd ? `; check: ${checkCmd}` : autoSkip ? `; check skipped (only ${changedVsLive.length} skipCheckOnly file${changedVsLive.length === 1 ? '' : 's'} changed)` : confirmed ? `; check skipped: the full suite already passed on exactly this tree (${confirmed.note})` : '';
   const changedEnv = changedVsLive.length ? { XYZ_PROMOTE_CHANGED: changedVsLive.join('\n') } : {};
   const version = snap.id, dir = join(p.x, 'versions', version);
   const fail = (c, where) => new Error(`check failed${where} ("${activeCheck}", exit ${c.status}); nothing went live.\n${String(c.stdout + c.stderr).trim().split('\n').slice(-15).join('\n')}`);
@@ -138,7 +169,7 @@ export function promote(p, { who = 'agent', saved = false, from = null, lane = n
       const zUpdates = {};
       const bf = join(p.z, 'test-buffer', 'buffer.json');
       if (existsSync(bf)) zUpdates['test-buffer/buffer.json'] = readFileSync(bf);
-      sealArchive(candPath, { tested: runCheck, promoted: true, zUpdates });
+      sealArchive(candPath, { tested: runCheck || !!confirmed, promoted: true, zUpdates });
       mkdirSync(join(p.x, 'versions'), { recursive: true });
       writeAtomic(join(p.x, 'versions', `${version}.xyz`), readFileSync(candPath), 0o644);
       bundleSealed = `${version}.xyz`;
@@ -268,7 +299,7 @@ export function pruneVersions(p, { keep = 3, dryRun = false } = {}) {
 export function promoteCli({ p, who, out, rest = [], flags = {}, lane = null }) {
   const arg = rest[0] ?? null;
   if (!lane && arg && /^L\d+$/i.test(arg)) lane = LANE.getLane(p, arg.toUpperCase());
-  const r = promote(p, { who, saved: !!flags.saved, from: lane ? null : arg, lane, force: !!flags.yes, skipCheck: !!(flags['no-check'] || flags['skip-check']), checkCmd: typeof flags.check === 'string' ? flags.check : null }); out(r, `Live now: ${r.label}\n  ${r.why}\n  Go back with: xyz rollback`); if (r.restartFailed) { console.error('xyz: the restart failed; see the receipt above'); process.exitCode = 1; } }
+  const r = promote(p, { who, saved: !!flags.saved, from: lane ? null : arg, lane, force: !!flags.yes, skipCheck: !!(flags['no-check'] || flags['skip-check']), checkCmd: typeof flags.check === 'string' ? flags.check : null, recheck: !!flags.recheck }); out(r, `Live now: ${r.label}\n  ${r.why}\n  Go back with: xyz rollback`); if (r.restartFailed) { console.error('xyz: the restart failed; see the receipt above'); process.exitCode = 1; } }
 export function rollbackCli({ p, who, out }) { const r = rollback(p, { who }); out(r, `Live now: ${r.label}\n  ${r.why}`); if (r.restartFailed) { console.error('xyz: the restart failed; see the receipt above'); process.exitCode = 1; } }
 export function pruneCli({ projects, flags, out }) {
   const keep = flags.keep === true || flags.keep == null ? 3 : Math.max(1, Number(flags.keep) || 3);

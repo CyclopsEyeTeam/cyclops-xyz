@@ -120,7 +120,8 @@ test('opt-in bundle:true runs xyz test, xyz try, and test-on-the-way xyz promote
   assert.equal(tryRes.code, 0, tryRes.out);
 
   // 3. Test-on-the-way xyz promote with bundle:true produces ONLY the single sealed TESTED|PROMOTED .xyz in X/versions/
-  const pRes = xyz(root, ['promote'], { cwd: folder, env: { XYZ_TEST_LOAD: '0' } });
+  // (--recheck: the green xyz test above would otherwise stand in for the check on exactly this content)
+  const pRes = xyz(root, ['promote', '--recheck'], { cwd: folder, env: { XYZ_TEST_LOAD: '0' } });
   assert.equal(pRes.code, 0, pRes.out);
   const vdir = join(home, 'X/versions');
   const allEntries = readdirSync(vdir);

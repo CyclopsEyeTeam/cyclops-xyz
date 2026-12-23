@@ -41,7 +41,10 @@ const HELP = `xyz — keep your work as X (live), Y (source) and Z (memory)
   xyz promote              check Y, then make it the live version in X
                            (--saved: only what's kept, checked on that copy · xyz promote r-0042: that receipt's state
                             · xyz promote L7, or xyz promote inside a lane: what's live + only that lane's work
-                            · --check="<cmd>": run a targeted check · --no-check: skip the full check)
+                            · --check="<cmd>": run a targeted check · --no-check: skip the full check
+                            · --recheck: run the check even when a green xyz test already passed on exactly this tree)
+                           A green whole-suite xyz test on exactly the content being promoted stands in for the check
+                           when the check is that suite (a plain "xyz test ..." command, or tests.confirmsCheck: true in xyz.json).
                            One check runs at a time per project; the others wait their turn and say who they wait for.
   xyz rollback             go back to the previous live version
   xyz prune [project]      remove old live versions in X/versions/, keeping latest + 2 behind (--all, --keep=3, --dry-run)
@@ -59,7 +62,7 @@ for (let i = 0; i < argv.length; i++) {
   if (a.startsWith('--') && a.length > 2) { const [k, v] = a.slice(2).split(/=(.*)/s); if (v !== undefined) flags[k] = v; else if (VALUE_FLAGS.has(k)) flags[k] = argv[++i]; else flags[k] = true; }
   else pos.push(a);
 }
-const KNOWN = new Set(['to', 'with-live', 'saved', 'wait', 'keep', 'learned', 'hook', 'json', 'yes', 'who', 'at', 'all', 'dry-run', 'include-online', 'skip-changed', 'help', 'full', 'bail', 'jobs', 'log', 'max-age-hours', 'no-wait', 'remote', 'local', 'single', 'no-check', 'skip-check', 'live', 'only', 'check', 'changed', 'verify', 'no-verify', 'out', 'title', 'from', 'lane', 'for', 'ttl', 'body', 'reader', 'note', 'viewer', 'project', 'max', 'pin', 'mark-announced']);
+const KNOWN = new Set(['to', 'with-live', 'saved', 'wait', 'keep', 'learned', 'hook', 'json', 'yes', 'who', 'at', 'all', 'dry-run', 'include-online', 'skip-changed', 'help', 'full', 'bail', 'jobs', 'log', 'max-age-hours', 'no-wait', 'remote', 'local', 'single', 'no-check', 'skip-check', 'recheck', 'live', 'only', 'check', 'changed', 'verify', 'no-verify', 'out', 'title', 'from', 'lane', 'for', 'ttl', 'body', 'reader', 'note', 'viewer', 'project', 'max', 'pin', 'mark-announced']);
 const who = () => flags.who || process.env.XYZ_WHO || (process.stdin.isTTY ? 'owner' : 'agent');
 const out = (obj, text) => console.log(flags.json ? JSON.stringify(obj, null, 2) : text);
 const fail = msg => { console.error(`xyz: ${msg}`); process.exit(1); };

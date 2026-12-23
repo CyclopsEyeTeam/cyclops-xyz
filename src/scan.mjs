@@ -1,7 +1,19 @@
 // Look at Y: which files are there now (skipping junk and runtime state), and what changed.
 import { readdirSync, lstatSync, readFileSync, readlinkSync, existsSync } from 'node:fs';
 import { join, normalize } from 'node:path';
+import { createHash } from 'node:crypto';
 import { putBlob } from './store.mjs';
+
+/** Content identity of a file map: same paths, content, modes and links give the same hash in Y, a lane,
+ *  a check copy or a snapshot — mtimes and sizes are not part of it. A green whole-suite test records this
+ *  for the tree it ran on, and promote compares it against the exact state it is about to ship. */
+export function treeHash(files) {
+  const lines = Object.keys(files).sort().map(rel => {
+    const f = files[rel];
+    return `${rel}\0${f.link !== undefined ? `l:${f.link}` : `b:${f.hash}`}\0${f.mode ?? 0}`;
+  });
+  return createHash('sha256').update(lines.join('\n')).digest('hex');
+}
 
 /** What no project has in its memory: dependencies, caches, runtime state and XYZ's own working files.
  *  A project can name any of these back in, by path (`xyz save --only <path>`) or by pattern (`skip: ["!*.log"]`). */
