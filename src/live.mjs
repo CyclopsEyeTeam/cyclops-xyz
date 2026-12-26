@@ -3,7 +3,7 @@ import { mkdirSync, existsSync, readlinkSync, symlinkSync, renameSync, readFileS
 import { join, basename, dirname } from 'node:path';
 import { spawnSync, execFileSync } from 'node:child_process';
 import { withLock } from './lock.mjs';
-import { save, latestSnapshot, loadSnapshot, writeSnapshot } from './save.mjs';
+import { save, latestSnapshot, loadSnapshot, writeSnapshot, changesNow, lastWriters, sameAuthor } from './save.mjs';
 import { diff, treeHash } from './scan.mjs';
 import { testSalt } from './test.mjs';
 import * as LANE from './lane.mjs';
@@ -104,7 +104,20 @@ export function promote(p, { who = 'agent', saved = false, from = null, lane = n
     // a lane whose work is live but not landed: promoting Y (which doesn't have it yet) would take it back out
     const waiting = LANE.liveNotLanded(p);
     if (waiting.length && !force) throw new Error(`${waiting.map(l => `${l.id} (${l.who})`).join(', ')} ${waiting.length === 1 ? 'is' : 'are'} live but not landed in Y yet, so promoting Y would take that work back out of X. Land ${waiting.length === 1 ? 'it' : 'them'} first (xyz land in the lane), promote the lane again, or add --yes to promote Y anyway.`);
-    if (!exact) save(p, { kind: 'auto', who, why: 'before promote' });
+    if (!exact) {
+      if (!force) {
+        const c = changesNow(p), dirty = [...c.added, ...c.changed, ...c.removed];
+        if (dirty.length) {
+          const writers = lastWriters(p.z, c.last?.at ?? 0, dirty, c.files);
+          const foreign = dirty.filter(rel => writers.has(rel) && !sameAuthor(writers.get(rel), who)).map(rel => `${writers.get(rel)}: ${rel}`);
+          if (foreign.length) {
+            const list = `${foreign.slice(0, 6).join(' · ')}${foreign.length > 6 ? ` (+${foreign.length - 6} more)` : ''}`;
+            throw new Error(`other agents have unsaved work in Y (${list}). Use \`xyz promote --saved\` to ship only what is kept, or add --yes to include it.`);
+          }
+        }
+      }
+      save(p, { kind: 'auto', who, why: 'before promote' });
+    }
     let s = latestSnapshot(p.z);
     if (from) { const r = getReceipt(p.z, from); if (!r.snapshot) throw new Error(`${r.id} has no saved state to promote`); s = loadSnapshot(p.z, r.snapshot); }
     if (!s) throw new Error('nothing saved yet to promote');

@@ -29,8 +29,10 @@ version-control ceremony: never ask them about commits, staging, branches or sav
 
 **Working alongside other agents: take a lane**
 - If other agents may be working in the same project, don't edit Y directly. Run
-  `xyz lane "what you're doing" --who <your name>` (or `xyz lane --live "what for"` to start directly from live X when Y has other WIP): you get your own numbered copy (L1, L2, …) and its path.
+  `xyz lane "what you're doing" --who <your name>` (or `--saved` for the last saved head, `--live` for live X;
+  if another agent has signed unsaved work in Y, a new lane starts from saved Y automatically): you get your own numbered copy (L1, L2, …) and its path.
   Work there. `xyz save "why"` inside the lane keeps it safe in Z (no receipt in Y).
+- Pull newer saved Y into your lane anytime with `xyz sync` (3-way merge without landing), or preview a landing with `xyz land --dry-run`.
 - When done, `xyz land` (from inside the lane) merges your changes into Y in the order lanes land, with one
   receipt signed by you holding only your files. Others' work is never swept into your receipt.
 - If it says your files clash with work that landed first, nothing was landed: your lane now sits on top of Y.
@@ -38,7 +40,7 @@ version-control ceremony: never ask them about commits, staging, branches or sav
   line by line, Y's version sits next to yours as `<file>.Y-L2`: keep what you want, then delete that file.
   `xyz land` refuses until every clash is settled.
 - To make only your lane's work live: `xyz promote` inside the lane (live + your changes, checked on that copy). Land it afterwards so Y has it too.
-- `xyz lanes` shows who is working where. `xyz drop --yes` abandons a lane (its last state stays in Z).
+- `xyz lanes` shows who is working where, whether Y moved on, and any overlapping files across lanes and Y. `xyz drop --yes` abandons a lane (its last state stays in Z).
 - To hand work to another agent without touching Y or Z, put it on the **bench**: the transient counter in
   `<project home>/.xyz/bench/`, no lock and no ceremony. `xyz bench drop <file> --title "..." --from <you>`
   (or `--body "..."`, plus `--for <who>` and `--ttl <beats>`) leaves a note; `xyz bench grab <slot> --reader <you>`
@@ -59,11 +61,12 @@ version-control ceremony: never ask them about commits, staging, branches or sav
 **When you finish a piece of work**
 - `xyz save "what you did and why, in plain words" --who <your agent name>` (or set `XYZ_WHO`). A save that names
   its author keeps only that author's signed files plus anything nobody signed — another agent's signed work stays
-  unsaved and is named in the output. Add `--all` to keep the whole tree anyway, or `--only=a,b` for named files —
+  unsaved and is named in the output. Add `--mine` to keep strictly files you signed (leaving unsigned files untouched),
+  `--all` to keep the whole tree anyway, or `--only=a,b` for named files —
   a name beats the skip list, so `--only build/run.log` keeps that log from then on (`.git`, `.xyz` and paths
   outside Y cannot be named in).
   Add `--learned "<one thing about this terrain>"` to leave a line in the map for the next agent.
-  One receipt per finished piece is ideal; the auto-saver also keeps changes every 15 minutes, one receipt per signer.
+  One receipt per finished piece is ideal; the auto-saver also keeps settled changes every 15 minutes (`--settle=60s` skips active edits), one receipt per signer.
 - If `xyz save` says Z can't be written from where you are (a sandbox), that's fine: your note waits in Y
   and the auto-saver turns it into a signed receipt.
 - Update `Z/NOTES.md` ("How it runs", "In progress", "For the next person") instead of adding new
@@ -91,7 +94,7 @@ version-control ceremony: never ask them about commits, staging, branches or sav
   the person asked for it.
 
 **Who changed what**
-- With the edit hook installed (`xyz touch --hook` on Claude Code's PostToolUse for Edit/Write; other agents add `--who <name>`, e.g. Qoder: `xyz touch --hook --who qoder`), every edit in
+- With the edit hook installed (`xyz touch --hook` on Claude Code's PostToolUse for Edit/Write; other agents add `--who <name>`, e.g. Qoder: `xyz touch --hook --who qoder`, or sign files directly with `xyz touch <files> --who <name>`), every edit in
   Y is signed, and the auto-saver keeps one receipt per agent, so each agent's work can be undone alone.
 - `xyz changed` lists every unsaved file and who last edited it.
 - If a project is busy, xyz names who holds it; add `--wait` to wait while the holder is still running (or `--wait=45m` for at most that long) instead of retrying.

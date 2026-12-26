@@ -62,16 +62,40 @@ function removeEntry(root, rel) {
   for (let d = dirname(join(root, rel)); d.startsWith(root + '/'); d = dirname(d)) { try { if (readdirSync(d).length) break; rmdirSync(d); } catch { break; } }
 }
 
-/** Start a lane: a copy of Y as it is right now (or current live X with fromLive), numbered in order. */
-export function startLane(p, { why, who, fromLive = false }) {
-  return withLock(p.z, () => {
-    let files;
+/** Start a lane: a copy of Y as it is right now (or current live X with fromLive, or last saved snapshot with fromSaved),
+ *  numbered in order. Holds Z/lock only to pick the snapshot and reserve the lane slot; disk copying runs outside the lock
+ *  so concurrent lanes and saves never block each other. If Y has unsaved files signed by other agents, starts from the last
+ *  saved snapshot automatically so others' WIP never leaks into this lane's base. */
+export function startLane(p, { why, who, fromLive = false, fromSaved = false }) {
+  const { lane, files, usedSaved, skippedForeign, dirtyInY } = withLock(p.z, () => {
+    let files, usedSaved = false, skippedForeign = [], dirtyInY = 0;
     if (fromLive) {
       let cur = null; try { cur = basename(readlinkSync(join(p.x, 'current'))).replace(/\.xyz$/, ''); } catch {}
       if (!cur) throw new Error('nothing is live in X yet; start a lane from Y without --live');
       files = SAVE.loadSnapshot(p.z, cur).files;
+    } else if (fromSaved) {
+      const head = latestSnapshot(p.z);
+      files = head ? head.files : scan(p.y, p.z, { skip: skipFor(p) }).files;
+      usedSaved = !!head;
     } else {
-      files = scan(p.y, p.z, { skip: skipFor(p), prev: latestSnapshot(p.z)?.files ?? {} }).files;
+      const head = latestSnapshot(p.z);
+      const yFiles = scan(p.y, p.z, { skip: skipFor(p), prev: head?.files ?? {} }).files;
+      const d = head ? diff(head.files, yFiles) : { added: [], changed: [], removed: [] };
+      const dirty = [...d.added, ...d.changed, ...d.removed];
+      if (dirty.length && head) {
+        const writers = SAVE.lastWriters(p.z, head.at ?? 0, dirty, yFiles);
+        const foreign = dirty.filter(rel => writers.has(rel) && !SAVE.sameAuthor(writers.get(rel), who));
+        if (foreign.length) {
+          files = head.files;
+          usedSaved = true;
+          skippedForeign = foreign.map(rel => `${writers.get(rel)}: ${rel}`);
+        } else {
+          files = yFiles;
+          dirtyInY = dirty.length;
+        }
+      } else {
+        files = yFiles;
+      }
     }
     mkdirSync(lanesZ(p), { recursive: true });
     const cf = join(lanesZ(p), 'counter');
@@ -79,15 +103,17 @@ export function startLane(p, { why, who, fromLive = false }) {
     n = Math.max(n, ...listLanes(p, { all: true }).map(l => l.n), 0) + 1;
     writeAtomic(cf, String(n));
     const id = `L${n}`, path = join(p.home, 'lanes', `${id}-${slug(why)}`);
-    const lane = { id, n, who, why, at: Date.now(), path, status: 'open', home: p.home, ...(fromLive ? { fromLive: true } : {}) };
+    const lane = { id, n, who, why, at: Date.now(), path, status: 'open', home: p.home, ...(fromLive ? { fromLive: true } : {}), ...(usedSaved ? { fromSaved: true } : {}) };
     putFiles(p, lane, 'base', files); putMeta(p, lane);
-    mkdirSync(path, { recursive: true });
-    for (const [rel, f] of Object.entries(files)) writeEntry(path, rel, f, p.z);
-    for (const d of new Set([...(p.config.deps ?? []), ...LINKED])) if (existsSync(join(p.y, d)) && !existsSync(join(path, d))) symlinkSync(join(p.y, d), join(path, d));
-    writeAtomic(join(path, '.xyz'), p.home + '\n');
-    writeAtomic(join(path, '.xyz-lane'), JSON.stringify({ home: p.home, id }) + '\n');
-    return { ...lane, files: Object.keys(files).length };
+    return { lane, files, usedSaved, skippedForeign, dirtyInY };
   });
+  // Materialize the lane folder outside Z/lock so other agents can save, land, or open lanes concurrently.
+  mkdirSync(lane.path, { recursive: true });
+  for (const [rel, f] of Object.entries(files)) writeEntry(lane.path, rel, f, p.z);
+  for (const d of new Set([...(p.config.deps ?? []), ...LINKED])) if (existsSync(join(p.y, d)) && !existsSync(join(lane.path, d))) symlinkSync(join(p.y, d), join(lane.path, d));
+  writeAtomic(join(lane.path, '.xyz'), p.home + '\n');
+  writeAtomic(join(lane.path, '.xyz-lane'), JSON.stringify({ home: p.home, id: lane.id }) + '\n');
+  return { ...lane, files: Object.keys(files).length, fromSaved: usedSaved, skippedForeign, dirtyInY };
 }
 
 const laneNow = (p, l) => scan(l.path, p.z, { skip: skipFor(p), prev: (() => { try { return filesOf(p, l, 'checkpoint'); } catch { return filesOf(p, l, 'base'); } })() }).files;
@@ -95,12 +121,16 @@ const yNow = (p, head) => scan(p.y, p.z, { skip: skipFor(p), prev: head?.files ?
 const laneAlive = l => existsSync(join(l.path, '.xyz-lane'));
 const SIDE = l => `.Y-${l.id}`; // Y's version of a file that clashed and can't be merged line by line
 
-/** Keep the lane's work in Z (the auto-saver does this for every open lane). Returns the changed count. */
+/** Keep the lane's work in Z (the auto-saver does this for every open lane). Returns the changed count.
+ *  Scans the lane folder outside Z/lock (blobs are content-addressed and atomic) so checkpointing never blocks Y. */
 export function checkpoint(p, l, note = null) {
+  const pre = getLane(p, l.id);
+  if (pre.status !== 'open' || !laneAlive(pre)) return null;
+  const files = laneNow(p, pre);
   return withLock(p.z, () => {
     const cur = getLane(p, l.id);
     if (cur.status !== 'open' || !laneAlive(cur)) return null;
-    const files = laneNow(p, cur), d = diff(filesOf(p, cur, 'base'), files);
+    const d = diff(filesOf(p, cur, 'base'), files);
     putFiles(p, cur, 'checkpoint', files);
     putMeta(p, { ...cur, checkpointAt: Date.now(), ...(note ? { notes: [...(cur.notes ?? []), { at: Date.now(), why: note }] } : {}) });
     return d.added.length + d.removed.length + d.changed.length;
@@ -187,8 +217,64 @@ export function markLaneLive(p, id, live) {
 /** Open lanes whose work is live in X but not yet landed in Y. */
 export const liveNotLanded = p => listLanes(p).filter(l => l.live?.length);
 
-/** Land a lane into Y. Lanes land one at a time (Z lock), in the order they ask. */
-export function land(p, l, { why = '', who = l.who, keep = false } = {}) {
+/** Pull latest saved Y into an open lane (3-way merge) without touching Y, creating a receipt, or closing the lane.
+ *  Clashes are marked in the lane just like `land`, and `base` advances to the saved Y head. */
+export function syncLaneWithY(p, l) {
+  const pre = getLane(p, l.id);
+  if (pre.status !== 'open') throw new Error(`lane ${pre.id} is ${pre.status}`);
+  if (!laneAlive(pre)) throw new Error(`lane ${pre.id}'s folder is missing (${pre.path}); nothing synced.`);
+  const left = unresolved(pre);
+  if (left.length) return { synced: false, unresolved: left, updated: [], merged: [], clashes: [] };
+  const mine = laneNow(p, pre);
+  return withLock(p.z, () => {
+    l = getLane(p, pre.id);
+    if (l.status !== 'open') throw new Error(`lane ${l.id} is ${l.status}`);
+    const base = filesOf(p, l, 'base');
+    const head = latestSnapshot(p.z);
+    const target = head?.files ?? {};
+    const dY = diff(base, target);
+    const yChanged = [...dY.added, ...dY.changed, ...dY.removed];
+    if (!yChanged.length) return { synced: true, upToDate: true, updated: [], merged: [], clashes: [] };
+    const dMine = diff(base, mine);
+    const touched = new Set([...dMine.added, ...dMine.changed, ...dMine.removed]);
+    const updated = [], merged = [], clashes = [];
+    for (const rel of yChanged) {
+      const b = base[rel], m = mine[rel], t = target[rel];
+      if (!touched.has(rel)) { updated.push([rel, t ?? null]); continue; }
+      if (eq(t, m)) continue;
+      if (b?.hash && m?.hash && t?.hash) {
+        const bufs = [b, m, t].map(e => getBlob(p.z, e.hash));
+        if (bufs.every(isText)) {
+          const r = merge3(p.z, b, m, t, ['Y (saved)', `${l.id} (${l.who})`]);
+          if (r?.clean) { merged.push([rel, { hash: putBlob(p.z, r.buf), mode: m.mode }]); continue; }
+          if (r) { clashes.push({ rel, kind: 'text', marked: r.buf }); continue; }
+        }
+      }
+      clashes.push({ rel, kind: 'side', theirs: t ?? null, why: !m ? 'removed in your lane, changed in Y' : !t ? 'changed in your lane, removed in Y' : !b ? 'added in both your lane and Y, differently' : 'changed on both sides and can\'t be merged line by line' });
+    }
+    for (const [rel, f] of updated) { if (f) writeEntry(l.path, rel, f, p.z); else removeEntry(l.path, rel); }
+    for (const [rel, f] of merged) writeEntry(l.path, rel, f, p.z);
+    for (const c of clashes) {
+      if (c.kind === 'text') writeAtomic(join(l.path, c.rel), c.marked, mine[c.rel]?.mode ?? 0o644);
+      else if (c.theirs) writeEntry(l.path, c.rel + SIDE(l), c.theirs, p.z);
+      else writeAtomic(join(l.path, c.rel + SIDE(l)), `Y removed ${c.rel} after ${l.id} started.\nKeep your ${c.rel} to bring it back, or delete it to agree; then delete this file.\n`);
+    }
+    putFiles(p, l, 'base', target);
+    putFiles(p, l, 'checkpoint', laneNow(p, l));
+    putMeta(p, { ...l, syncedAt: Date.now(), clashes: clashes.map(c => ({ rel: c.rel, kind: c.kind })) });
+    return {
+      synced: true,
+      upToDate: false,
+      updated: updated.map(([rel]) => rel),
+      merged: merged.map(([rel]) => rel),
+      clashes: clashes.map(c => ({ rel: c.rel, kind: c.kind, why: c.why ?? null, side: c.kind === 'side' ? c.rel + SIDE(l) : null })),
+    };
+  });
+}
+
+/** Land a lane into Y. Lanes land one at a time (Z lock), in the order they ask.
+ *  dryRun: check whether landing would merge cleanly or clash, without writing Y, the lane, or Z. */
+export function land(p, l, { why = '', who = l.who, keep = false, dryRun = false } = {}) {
   return withLock(p.z, () => {
     l = getLane(p, l.id);
     if (l.status !== 'open') throw new Error(`lane ${l.id} is ${l.status}`);
@@ -202,15 +288,16 @@ export function land(p, l, { why = '', who = l.who, keep = false } = {}) {
     if (!touched.length) return { landed: [], clashes: [], nothing: true };
     // files this lane touches that someone has unsaved edits to in Y: keep those edits under their own receipt first,
     // so this lane's receipt (and its undo) holds only this lane's change
-    const dirty = touched.filter(rel => !eq(theirs[rel], head?.files?.[rel]) && !eq(theirs[rel], base[rel]));
-    if (dirty.length) {
+    const dirty = touched.filter(rel => !eq(theirs[rel], head?.files?.[rel]));
+    if (dirty.length && !dryRun) {
       const { save, lastWriters } = SAVE;
-      const w = lastWriters(p.z, head?.at ?? 0, dirty);
+      const w = lastWriters(p.z, head?.at ?? 0, dirty, theirs);
       const whos = [...new Set(dirty.map(r => w.get(r) ?? 'someone in Y'))].join(' + ');
       save(p, { kind: 'auto', who: whos, only: dirty, title: `Kept before ${l.id} landed: ${dirty.length} unsaved file${dirty.length === 1 ? '' : 's'} in Y`, why: `unsaved work in files ${l.id} also changed` });
       head = latestSnapshot(p.z);
     }
     const plan = [], clashes = [];
+    let mergedCount = 0;
     for (const rel of touched) {
       const b = base[rel], m = mine[rel], t = theirs[rel];
       if (eq(t, m)) continue;                                  // Y already has it
@@ -219,25 +306,36 @@ export function land(p, l, { why = '', who = l.who, keep = false } = {}) {
         const bufs = [b, m, t].map(e => getBlob(p.z, e.hash));
         if (bufs.every(isText)) {
           const r = merge3(p.z, b, m, t, [`Y (landed before ${l.id})`, `${l.id} (${l.who})`]);
-          if (r?.clean) { plan.push([rel, { hash: putBlob(p.z, r.buf), mode: m.mode }]); continue; }
+          if (r?.clean) { plan.push([rel, { hash: putBlob(p.z, r.buf), mode: m.mode }]); mergedCount++; continue; }
           if (r) { clashes.push({ rel, kind: 'text', marked: r.buf }); continue; }
         }
       }
       clashes.push({ rel, kind: 'side', theirs: t ?? null, why: !m ? 'removed in your lane, changed in Y' : !t ? 'changed in your lane, removed in Y' : !b ? 'added in both your lane and Y, differently' : 'changed on both sides and can\'t be merged line by line' });
     }
+    if (dryRun) {
+      return {
+        dryRun: true,
+        landed: plan.map(([rel]) => rel),
+        merged: mergedCount,
+        dirtyInY: dirty,
+        clashes: clashes.map(c => ({ rel: c.rel, kind: c.kind, why: c.why ?? null, side: c.kind === 'side' ? c.rel + SIDE(l) : null })),
+      };
+    }
     const unsafeRel = plan.map(([rel]) => [rel, linkOnTheWay(p.y, rel)]).find(([, w]) => w);
     if (unsafeRel) throw new Error(`nothing landed: in Y, ${unsafeRel[1]} is a link, so writing ${unsafeRel[0]} could land outside the project`);
     if (clashes.length) {
-      // nothing lands; the lane moves onto Y as it is now, keeping its own changes, with every clash left to decide
+      // nothing lands; the lane moves onto saved Y (which already includes any overlapping unsaved Y files),
+      // keeping its own changes, without pulling in unrelated unsaved WIP from Y
+      const savedBase = head?.files ?? theirs;
       const keepMine = new Set(touched);
-      syncLane(p, l, theirs, mine, keepMine);
+      syncLane(p, l, savedBase, mine, keepMine);
       for (const [rel, f] of plan) if (f?.hash && f.hash !== mine[rel]?.hash) writeEntry(l.path, rel, f, p.z); // clean merges
       for (const c of clashes) {
         if (c.kind === 'text') writeAtomic(join(l.path, c.rel), c.marked, mine[c.rel]?.mode ?? 0o644);
         else if (c.theirs) writeEntry(l.path, c.rel + SIDE(l), c.theirs, p.z);
         else writeAtomic(join(l.path, c.rel + SIDE(l)), `Y removed ${c.rel} after ${l.id} started.\nKeep your ${c.rel} to bring it back, or delete it to agree; then delete this file.\n`);
       }
-      putFiles(p, l, 'base', theirs);
+      putFiles(p, l, 'base', savedBase);
       putMeta(p, { ...l, rebasedAt: Date.now(), clashes: clashes.map(c => ({ rel: c.rel, kind: c.kind })) });
       return { landed: [], clashes: clashes.map(c => ({ rel: c.rel, kind: c.kind, why: c.why ?? null, side: c.kind === 'side' ? c.rel + SIDE(l) : null })) };
     }
@@ -271,8 +369,8 @@ export function land(p, l, { why = '', who = l.who, keep = false } = {}) {
     const r = writeReceipt(p.z, { id: nextId(p.z), kind: 'land', who, at, title: `${l.id} landed: ${String(reason).split(/\.(?:\s|$)|\n/)[0].slice(0, 60)}`, why: reason,
       snapshot, before: head?.id ?? null, added, removed, changed, lane: l.id, note: `Lane ${l.id} (${l.who}) started ${new Date(l.at).toISOString().slice(0, 16).replace('T', ' ')} — "${l.why}". Only this lane's files are in this receipt.` });
     if (keep) {
-      // the lane carries on from Y as it is now: everything it had is in Y, so it can simply become Y again
-      const now = yNow(p, latestSnapshot(p.z));
+      // the lane carries on from saved Y (never pulling in unrelated unsaved WIP from Y)
+      const now = latestSnapshot(p.z)?.files ?? {};
       syncLane(p, l, now, laneNow(p, l), new Set());
       putFiles(p, l, 'base', now); putFiles(p, l, 'checkpoint', laneNow(p, l));
       putMeta(p, { ...l, landedAt: Date.now(), clashes: [], receipts: [...(l.receipts ?? []), r.id] });
@@ -320,12 +418,51 @@ export function tidyLanes(p) {
   }));
 }
 
+/** Files currently touched by 2+ open lanes, or by an open lane and unsaved edits in Y. */
+export function laneOverlaps(p) {
+  const open = listLanes(p).filter(laneAlive);
+  if (!open.length) return [];
+  const holders = new Map();
+  const add = (rel, label) => { const s = holders.get(rel) ?? []; if (!s.includes(label)) { s.push(label); holders.set(rel, s); } };
+  for (const l of open) {
+    try {
+      const d = diff(filesOf(p, l, 'base'), laneNow(p, l));
+      for (const rel of [...d.added, ...d.changed, ...d.removed]) add(rel, l.id);
+    } catch {}
+  }
+  try {
+    const head = latestSnapshot(p.z);
+    if (head) {
+      const d = diff(head.files, yNow(p, head));
+      for (const rel of [...d.added, ...d.changed, ...d.removed]) if (holders.has(rel)) add(rel, 'Y (unsaved)');
+    }
+  } catch {}
+  return [...holders.entries()].filter(([, hs]) => hs.length > 1).sort((a, b) => a[0].localeCompare(b[0])).map(([file, hs]) => ({ file, holders: hs }));
+}
+
+export function laneOverlapLines(p, max = 6) {
+  const ov = laneOverlaps(p);
+  if (!ov.length) return [];
+  const head = ov.slice(0, max).map(x => `${x.file} (${x.holders.join(', ')})`).join(' · ');
+  return [`⚠ Overlapping files: ${head}${ov.length > max ? ` (+${ov.length - max} more)` : ''}`];
+}
+
 /** One line per open lane, for the project view and the arrival brief. */
 export function laneLines(p) {
+  const headFiles = latestSnapshot(p.z)?.files ?? null;
   return listLanes(p).map(l => {
-    let n = '?'; try { n = diff(filesOf(p, l, 'base'), laneNow(p, l)); n = n.added.length + n.changed.length + n.removed.length; } catch {}
+    let n = '?', behind = false;
+    try {
+      const base = filesOf(p, l, 'base');
+      const d = diff(base, laneNow(p, l));
+      n = d.added.length + d.changed.length + d.removed.length;
+      if (headFiles) {
+        const dy = diff(base, headFiles);
+        behind = (dy.added.length + dy.changed.length + dy.removed.length) > 0;
+      }
+    } catch {}
     const age = Math.round((Date.now() - l.at) / 60000);
-    return `${l.id}  ${l.who}  "${l.why}"  · ${n} file${n === 1 ? '' : 's'} changed · started ${age < 90 ? `${age} min` : `${Math.round(age / 60)} h`} ago${l.clashes?.length ? ` · ⚠ ${l.clashes.length} clash${l.clashes.length === 1 ? '' : 'es'} to fix` : ''}${l.live?.length ? ` · live (${l.live.at(-1).receipt}), not landed in Y yet` : ''}\n      ${l.path}`;
+    return `${l.id}  ${l.who}  "${l.why}"  · ${n} file${n === 1 ? '' : 's'} changed · started ${age < 90 ? `${age} min` : `${Math.round(age / 60)} h`} ago${behind ? ' · Y moved on (xyz sync)' : ''}${l.clashes?.length ? ` · ⚠ ${l.clashes.length} clash${l.clashes.length === 1 ? '' : 'es'} to fix` : ''}${l.live?.length ? ` · live (${l.live.at(-1).receipt}), not landed in Y yet` : ''}\n      ${l.path}`;
   });
 }
 
@@ -336,22 +473,46 @@ export function laneCli({ cmd, rest, flags, who, out, fail, here }) {
     case 'lane': {
       if (inLane && inLane.lane.status === 'open') fail(`you're already in lane ${inLane.lane.id}; land it first (xyz land) or work in it`);
       const why = rest.join(' ').trim(); if (!why) fail('say what the lane is for: xyz lane "team sharing"');
-      const p = here(null), fromLive = !!flags.live, l = startLane(p, { why, who, fromLive });
-      return out(l, `Lane ${l.id} is yours: ${l.files} files, copied from ${fromLive ? 'live X as it is right now' : 'Y as it is right now'}.\n  Work here: ${l.path}\n  Keep it safe as you go: xyz save "why"  (the auto-saver also keeps it)\n  When done:  xyz land   (merges into Y in order; clashes come back to you marked)`);
+      const p = here(null), fromLive = !!flags.live, fromSaved = !!flags.saved, l = startLane(p, { why, who, fromLive, fromSaved });
+      const fromText = fromLive ? 'live X as it is right now' : l.fromSaved ? 'last saved Y' : 'Y as it is right now';
+      const foreignNote = l.skippedForeign?.length ? `\n  Left others' unsaved Y edits out of your base (${l.skippedForeign.slice(0, 4).join(' · ')}${l.skippedForeign.length > 4 ? ` (+${l.skippedForeign.length - 4} more)` : ''}).` : '';
+      return out(l, `Lane ${l.id} is yours: ${l.files} files, copied from ${fromText}.${foreignNote}\n  Work here: ${l.path}\n  Keep it safe as you go: xyz save "why"  (the auto-saver also keeps it)\n  Pull newer Y anytime:   xyz sync\n  When done:  xyz land   (merges into Y in order; --dry-run to check first; clashes come back to you marked)`);
     }
     case 'lanes': {
       const p = inLane?.p ?? here(rest[0] ?? null), ls = listLanes(p, { all: !!flags.all });
       let suite = []; try { suite = suiteLines(p); } catch {}
-      const text = ls.length ? (flags.all ? ls.map(l => `${l.id}  ${l.status.padEnd(7)} ${l.who}  "${l.why}"${l.receipt ? `  → ${l.receipt}` : ''}`).join('\n') : laneLines(p).join('\n')) : 'No open lanes. Start one with: xyz lane "what for"';
+      let overlaps = []; try { if (!flags.all) overlaps = laneOverlapLines(p); } catch {}
+      const text = ls.length ? (flags.all ? ls.map(l => `${l.id}  ${l.status.padEnd(7)} ${l.who}  "${l.why}"${l.receipt ? `  → ${l.receipt}` : ''}`).join('\n') : [...laneLines(p), ...overlaps].join('\n')) : 'No open lanes. Start one with: xyz lane "what for"';
       return out(ls, suite.length ? `${text}\n\n${suite.join('\n')}` : text);
+    }
+    case 'sync': {
+      if (!inLane) fail('sync works inside a lane (cd into it); see lanes with: xyz lanes');
+      const { p, lane } = inLane;
+      if (lane.status !== 'open') fail(closedNote(inLane));
+      const r = syncLaneWithY(p, lane);
+      if (r.unresolved) { out(r, `Nothing synced: the last clash isn't settled yet.\n${r.unresolved.map(x => `  ${x}`).join('\n')}\nFix it, then run xyz sync or xyz land again.`); process.exitCode = 1; return; }
+      if (r.upToDate) return out(r, `Lane ${lane.id} is already up to date with saved Y.`);
+      if (r.clashes.length) {
+        process.exitCode = 1;
+        return out(r, `Synced ${lane.id} with saved Y (${r.updated.length} updated, ${r.merged.length} merged), with ${r.clashes.length} clash${r.clashes.length === 1 ? '' : 'es'} to settle:\n${r.clashes.map(c => c.kind === 'text' ? `  ${c.rel} — same lines changed on both sides: fix the <<<<<<< / >>>>>>> parts` : `  ${c.rel} — ${c.why}: Y's side is in ${c.side}; keep what you want in ${c.rel}, then delete ${c.side}`).join('\n')}\nSettle them, then run xyz land.`);
+      }
+      return out(r, `Lane ${lane.id} synced with saved Y: ${r.updated.length} updated · ${r.merged.length} auto-merged · 0 clashes.`);
     }
     case 'land': {
       if (!inLane) fail('land works inside a lane (cd into it); see lanes with: xyz lanes');
       const { p, lane } = inLane;
       if (lane.status !== 'open') fail(closedNote(inLane));
-      const r = land(p, lane, { why: rest.join(' ').trim(), who: flags.who || process.env.XYZ_WHO || lane.who, keep: !!flags.keep });
+      const r = land(p, lane, { why: rest.join(' ').trim(), who: flags.who || process.env.XYZ_WHO || lane.who, keep: !!flags.keep, dryRun: !!flags['dry-run'] });
       if (r.nothing) return out(r, `Nothing to land: lane ${lane.id} has no changes.`);
       if (r.unresolved) { out(r, `Nothing landed: the last clash isn't settled yet.\n${r.unresolved.map(x => `  ${x}`).join('\n')}\nThen run xyz land again.`); process.exitCode = 1; return; }
+      if (r.dryRun) {
+        if (r.clashes.length) {
+          process.exitCode = 1;
+          return out(r, `Dry run for ${lane.id}: ${r.clashes.length} file${r.clashes.length === 1 ? ' would clash' : 's would clash'} with Y (nothing changed):\n${r.clashes.map(c => `  ${c.rel} — ${c.why ?? 'same lines changed on both sides'}`).join('\n')}\nRun xyz sync to pull Y and settle in the lane.`);
+        }
+        const dirtyNote = r.dirtyInY?.length ? `\n  Note: ${r.dirtyInY.length} file${r.dirtyInY.length === 1 ? '' : 's'} also have unsaved edits in Y (would be saved in their own receipt first): ${r.dirtyInY.slice(0, 6).join(', ')}` : '';
+        return out(r, `Dry run for ${lane.id}: clean — ${r.landed.length} file${r.landed.length === 1 ? '' : 's'} would land${r.merged ? ` (${r.merged} auto-merged)` : ''}.${dirtyNote}`);
+      }
       if (r.clashes.length) return out({ ...r, clashes: r.clashes.map(c => ({ file: c.rel, why: c.why ?? 'same lines changed on both sides' })) },
         `Nothing landed yet: ${r.clashes.length} file${r.clashes.length === 1 ? ' clashes' : 's clash'} with work that landed in Y first.\nYour lane now sits on top of Y as it is. To settle:\n${r.clashes.map(c => c.kind === 'text' ? `  ${c.rel} — same lines changed on both sides: fix the <<<<<<< / >>>>>>> parts` : `  ${c.rel} — ${c.why}: Y's side is in ${c.side}; keep what you want in ${c.rel}, then delete ${c.side}`).join('\n')}\nThen run xyz land again.`);
       return out(r, `${lane.id} landed in Y: ${r.landed.length} file${r.landed.length === 1 ? '' : 's'}${r.receipt ? ` · receipt ${r.receipt.id}` : ' (Y already had them)'}.\n${r.kept ? '  The lane stays open on top of Y.' : r.folderLeft ? `  The lane is closed (its last state is kept in Z). Your shell is standing in it, so the folder stays until you leave;\n  the auto-saver tidies it away after. Carry on in Y: cd ${p.y}` : `  The lane is closed (its last state is kept in Z). Carry on in Y (${p.y}), or start a new lane.`}${r.receipt ? `\n  Undo with: xyz undo ${r.receipt.id}` : ''}`);

@@ -8,16 +8,17 @@ import { nameable } from '../src/scan.mjs';
 import { listReceipts, getReceipt, markdown } from '../src/receipts.mjs';
 import { projectView, projectInfo, listView, listInfo } from '../src/view.mjs';
 
-const COMMANDS = ['create', 'extract', 'pack', 'unpack', 'changed', 'diff', 'touch', 'arrive', 'map', 'lane', 'lanes', 'land', 'drop', 'bench', 'new', 'adopt', 'convert', 'save', 'status', 'receipts', 'show', 'undo', 'try', 'test', 'promote', 'rollback', 'prune', 'list', 'watch', 'help'];
+const COMMANDS = ['create', 'extract', 'pack', 'unpack', 'changed', 'diff', 'touch', 'arrive', 'map', 'lane', 'lanes', 'sync', 'land', 'drop', 'bench', 'new', 'adopt', 'convert', 'save', 'status', 'receipts', 'show', 'undo', 'try', 'test', 'promote', 'rollback', 'prune', 'list', 'watch', 'help'];
 const HELP = `xyz — keep your work as X (live), Y (source) and Z (memory)
 
   xyz                      everything about the project you're in (or the list, if you're not in one)
   xyz <project>            everything about one project: xyz my-app · xyz --my-app · xyz app · xyz cyclops cli (words are fine)
   xyz arrive               the short arrival brief for an agent (map, notes, what is moving)   (--hook: silent outside projects)
   xyz map [project]        refresh and show the project's map, Z/MAP.md (the auto-saver keeps it fresh)
-  xyz lane "why"           your own numbered copy of Y (L1, L2…) so agents never mix their work  (--live: copy live X)
-  xyz land ["why"]         inside a lane: merge it into Y in order, one receipt with only your files  (--keep)
-  xyz lanes                the open lanes: who, what for, how much changed   (--all for closed ones too)
+  xyz lane "why"           your own numbered copy of Y (L1, L2…) so agents never mix their work  (--saved: clean head · --live: live X)
+  xyz sync                 inside a lane: pull latest saved Y into the lane (3-way merge) without landing
+  xyz land ["why"]         inside a lane: merge it into Y in order, one receipt with only your files  (--keep · --dry-run)
+  xyz lanes                the open lanes: who, what for, how much changed, file overlaps   (--all for closed ones too)
   xyz drop [L2] --yes      close a lane without landing (its last state stays in Z)
   xyz bench <verb>         the transient counter between lanes and the project chat: drop · grab · hud · pin · promote · tick   (xyz help bench)
   xyz extract [project]    X, Y and Z in one .zip (to ~/XYZ/exports/; --to <file|folder>, --with-live)
@@ -29,7 +30,8 @@ const HELP = `xyz — keep your work as X (live), Y (source) and Z (memory)
                            --single: one folder made here that is X (live), with Y/ and Z/ inside it
   xyz adopt <folder>       bring a folder in where it is; it becomes Y
   xyz convert <folder>     bring a git folder in, keeping its story    (--dry-run to only look · --all [folder] · --include-online)
-  xyz save "why"           keep how Y is now, with a receipt saying why   (--only a,b: just those files, and a file you name is kept even if skip covers it · --who <you> in a busy Y keeps only your own signed files and leaves the rest unsaved · --all: everything unsaved · --learned "<tip>" adds to the map)
+  xyz save "why"           keep how Y is now, with a receipt saying why   (--only a,b: just those files, and a file you name is kept even if skip covers it · --who <you> in a busy Y keeps only your own signed + unsigned files · --mine: only files explicitly signed by --who · --all: everything unsaved · --learned "<tip>" adds to the map)
+  xyz touch <files> --who  sign edited files in Y for your agent (or --hook for PostToolUse stdin JSON)
   xyz receipts [n]         the latest receipts
   xyz show <receipt>       one receipt in full                         e.g. xyz show r-0042
   xyz diff [target] [file] unified line diff (unsaved Y, a lane, r-0042, or --live vs live X)
@@ -49,20 +51,20 @@ const HELP = `xyz — keep your work as X (live), Y (source) and Z (memory)
   xyz rollback             go back to the previous live version
   xyz prune [project]      remove old live versions in X/versions/, keeping latest + 2 behind (--all, --keep=3, --dry-run)
   xyz changed              every unsaved file in Y and who last edited it
-  xyz watch                save every project that changed (the auto-saver runs this every 15 min)
+  xyz watch                save every project that changed (the auto-saver runs this every 15 min; --settle=60s skips hot edits)
   xyz help                 this
 
 Everywhere: --json for tools, --yes to never be asked, --who <name> to sign receipts, --wait to wait for a busy project (--wait=45m for at most that long).`;
 
 // ---- arguments ----
 const argv = process.argv.slice(2), flags = {}, pos = [];
-const VALUE_FLAGS = new Set(['who', 'at', 'learned', 'to', 'jobs', 'log', 'max-age-hours', 'only', 'check', 'out', 'title', 'from', 'lane', 'for', 'ttl', 'body', 'reader', 'note', 'viewer', 'project', 'max']);
+const VALUE_FLAGS = new Set(['who', 'at', 'learned', 'to', 'jobs', 'log', 'max-age-hours', 'only', 'check', 'out', 'title', 'from', 'lane', 'for', 'ttl', 'body', 'reader', 'note', 'viewer', 'project', 'max', 'settle']);
 for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
   if (a.startsWith('--') && a.length > 2) { const [k, v] = a.slice(2).split(/=(.*)/s); if (v !== undefined) flags[k] = v; else if (VALUE_FLAGS.has(k)) flags[k] = argv[++i]; else flags[k] = true; }
   else pos.push(a);
 }
-const KNOWN = new Set(['to', 'with-live', 'saved', 'wait', 'keep', 'learned', 'hook', 'json', 'yes', 'who', 'at', 'all', 'dry-run', 'include-online', 'skip-changed', 'help', 'full', 'bail', 'jobs', 'log', 'max-age-hours', 'no-wait', 'remote', 'local', 'single', 'no-check', 'skip-check', 'recheck', 'live', 'only', 'check', 'changed', 'verify', 'no-verify', 'out', 'title', 'from', 'lane', 'for', 'ttl', 'body', 'reader', 'note', 'viewer', 'project', 'max', 'pin', 'mark-announced']);
+const KNOWN = new Set(['to', 'with-live', 'saved', 'wait', 'keep', 'learned', 'hook', 'json', 'yes', 'who', 'at', 'all', 'dry-run', 'include-online', 'skip-changed', 'help', 'full', 'bail', 'jobs', 'log', 'max-age-hours', 'no-wait', 'remote', 'local', 'single', 'no-check', 'skip-check', 'recheck', 'live', 'only', 'mine', 'settle', 'check', 'changed', 'verify', 'no-verify', 'out', 'title', 'from', 'lane', 'for', 'ttl', 'body', 'reader', 'note', 'viewer', 'project', 'max', 'pin', 'mark-announced']);
 const who = () => flags.who || process.env.XYZ_WHO || (process.stdin.isTTY ? 'owner' : 'agent');
 const out = (obj, text) => console.log(flags.json ? JSON.stringify(obj, null, 2) : text);
 const fail = msg => { console.error(`xyz: ${msg}`); process.exit(1); };
@@ -132,27 +134,42 @@ async function main() {
     case 'unpack': { const { unpackCli } = await import('../src/xyz-archive.mjs'); return unpackCli({ rest, flags, out, fail }); }
     case 'changed': {
       const p = here(named(rest)), { changesNow, lastWriters } = await import('../src/save.mjs');
-      const c = changesNow(p), dirty = [...c.changed, ...c.added, ...c.removed], w = lastWriters(p.z, c.last?.at ?? 0, dirty);
+      const c = changesNow(p), dirty = [...c.changed, ...c.added, ...c.removed], w = lastWriters(p.z, c.last?.at ?? 0, dirty, c.files);
       const rows = [...c.changed.map(f => ['~', f]), ...c.added.map(f => ['+', f]), ...c.removed.map(f => ['-', f])].map(([k, f]) => ({ kind: k, file: f, by: w.get(f) ?? null }));
       return out(rows, rows.length ? rows.map(r => `${r.kind} ${r.file}${r.by ? `   — ${r.by}` : '   — (not known)'}`).join('\n') + `\n${rows.length} unsaved file${rows.length === 1 ? '' : 's'}` : 'Nothing unsaved in Y.');
     }
     case 'touch': {
-      // PostToolUse hook: remember who edited which file, so the auto-saver can sign each agent's work
-      if (!flags.hook) fail('touch is for the edit hook: xyz touch --hook (reads the hook JSON on stdin)');
-      try {
-        const { recordTouch } = await import('../src/save.mjs'), { realpathSync, existsSync } = await import('node:fs'), { dirname, relative } = await import('node:path');
-        const ev = JSON.parse(readFileSync(0, 'utf8') || '{}'), file = ev.tool_input?.file_path ?? ev.tool_input?.notebook_path;
-        if (!file) return;
-        let dir = dirname(resolve(ev.cwd ?? '.', file)); while (!existsSync(dir)) dir = dirname(dir);
-        const p = resolveProject(null, dir); if (!p) return;
-        const abs = resolve(realpathSync(dir), relative(dir, resolve(ev.cwd ?? '.', file)));
-        if (!abs.startsWith(p.y + '/')) return; // lanes and other folders keep their own record
-        const agent = flags.who || 'claude'; // --who names the agent whose hook this is (e.g. qoder); each session gets its own suffix
-        recordTouch(p.z, abs.slice(p.y.length + 1), process.env.XYZ_WHO || (ev.session_id ? `${agent}-${String(ev.session_id).slice(0, 4)}` : agent));
-      } catch {}
-      return;
+      // Sign edited files in Y so xyz save --who and xyz watch keep each agent's work apart.
+      // Works both as a PostToolUse hook (--hook, reading JSON on stdin) and directly: xyz touch <files...> --who <name>.
+      const { recordTouch } = await import('../src/save.mjs'), { realpathSync, existsSync, lstatSync } = await import('node:fs'), { dirname, relative } = await import('node:path');
+      const statMeta = abs => { try { const st = lstatSync(abs); return st.isFile() ? { mtimeMs: st.mtimeMs, size: st.size } : null; } catch { return null; } };
+      if (flags.hook) {
+        try {
+          const ev = JSON.parse(readFileSync(0, 'utf8') || '{}'), file = ev.tool_input?.file_path ?? ev.tool_input?.notebook_path;
+          if (!file) return;
+          let dir = dirname(resolve(ev.cwd ?? '.', file)); while (!existsSync(dir)) dir = dirname(dir);
+          const p = resolveProject(null, dir); if (!p) return;
+          const abs = resolve(realpathSync(dir), relative(dir, resolve(ev.cwd ?? '.', file)));
+          if (!abs.startsWith(p.y + '/')) return; // lanes and other folders keep their own record
+          const agent = flags.who || 'claude'; // --who names the agent whose hook this is (e.g. qoder); each session gets its own suffix
+          recordTouch(p.z, abs.slice(p.y.length + 1), process.env.XYZ_WHO || (ev.session_id ? `${agent}-${String(ev.session_id).slice(0, 4)}` : agent), statMeta(abs));
+        } catch {}
+        return;
+      }
+      if (!rest.length) fail('name the files you edited: xyz touch src/a.mjs --who <your name>  (or use --hook for PostToolUse)');
+      const signer = flags.who || process.env.XYZ_WHO;
+      if (!signer) fail('say who edited them: xyz touch <files> --who <your name>');
+      const p = here(null), signed = [];
+      for (const f of rest) {
+        const abs = resolve(f);
+        if (!abs.startsWith(p.y + '/')) fail(`${f} is not inside Y (${p.y})`);
+        const rel = abs.slice(p.y.length + 1);
+        recordTouch(p.z, rel, signer, statMeta(abs));
+        signed.push(rel);
+      }
+      return out({ who: signer, signed }, `Signed ${signed.length} file${signed.length === 1 ? '' : 's'} as ${signer}: ${signed.join(', ')}`);
     }
-    case 'lane': case 'lanes': case 'land': case 'drop': {
+    case 'lane': case 'lanes': case 'sync': case 'land': case 'drop': {
       const { laneCli } = await import('../src/lane.mjs');
       return laneCli({ cmd, rest, flags, who: who(), out, fail, here });
     }
@@ -193,18 +210,30 @@ async function main() {
         + (missing.length ? `\n  No such file in Y: ${missing.join(' · ')}` : '');
       const namedJson = () => (refused.length || missing.length) ? { naming: { refused, missing } } : {};
       // Several agents can be mid-edit in one Y. A save that names its author keeps only what that author is
-      // known to have written, plus whatever nobody signed; --only or --all still decides for yourself.
+      // known to have written, plus whatever nobody signed (--mine keeps strictly signed files only); --only or --all still decides for yourself.
       const author = flags.who || process.env.XYZ_WHO || null;
-      const authorOnly = Boolean(author && !only && !flags.all);
-      const report = (!only && !flags.all) ? { foreign: [], unsigned: 0 } : null;
+      const mineOnly = Boolean(flags.mine && !only && !flags.all);
+      if (flags.mine && !author) fail('--mine needs an author name: xyz save "why" --who <you> --mine');
+      const authorOnly = Boolean(author && !only && !flags.all && !mineOnly);
+      const report = (!only && !flags.all) ? { foreign: [], unsigned: 0, unsignedFiles: [] } : null;
       const splitNote = () => {
-        if (!report?.foreign?.length) return '';
-        const names = report.foreign.map(x => `${x.by}: ${x.file}`).filter((v, i, a) => a.indexOf(v) === i);
-        const list = `${names.slice(0, 6).join(' · ')}${names.length > 6 ? ` (+${names.length - 6} more)` : ''}`;
-        return (author
-          ? `\n  Left unsaved, signed by others: ${list}\n  Keep them too: xyz save "why" --all`
-          : `\n  Also kept files signed by others: ${list}\n  Name who is saving (--who <you>) and a save keeps only your own files`)
-          + (author && report.unsigned ? `\n  ${report.unsigned} file${report.unsigned === 1 ? '' : 's'} kept with yours ${report.unsigned === 1 ? 'carries' : 'carry'} no signature — sign your edits once per agent: xyz touch --hook --who ${author}` : '');
+        const lines = [];
+        if (report?.foreign?.length) {
+          const names = report.foreign.map(x => `${x.by}: ${x.file}`).filter((v, i, a) => a.indexOf(v) === i);
+          const list = `${names.slice(0, 6).join(' · ')}${names.length > 6 ? ` (+${names.length - 6} more)` : ''}`;
+          lines.push(author
+            ? `\n  Left unsaved, signed by others: ${list}\n  Keep them too: xyz save "why" --all`
+            : `\n  Also kept files signed by others: ${list}\n  Name who is saving (--who <you>) and a save keeps only your own files`);
+        }
+        if (mineOnly && report?.unsignedFiles?.length) {
+          const u = report.unsignedFiles;
+          lines.push(`\n  Left unsaved (unsigned): ${u.slice(0, 6).join(' · ')}${u.length > 6 ? ` (+${u.length - 6} more)` : ''}`);
+        } else if (author && report?.unsigned && report?.foreign?.length) {
+          const u = report.unsignedFiles ?? [];
+          const ulist = u.length ? ` (${u.slice(0, 4).join(' · ')}${u.length > 4 ? ` (+${u.length - 4} more)` : ''})` : '';
+          lines.push(`\n  ${report.unsigned} file${report.unsigned === 1 ? '' : 's'} kept with yours ${report.unsigned === 1 ? 'carries' : 'carry'} no signature${ulist} — sign your edits once per agent: xyz touch --hook --who ${author}`);
+        }
+        return lines.join('');
       };
       let r;
       let learned = '';
@@ -212,16 +241,16 @@ async function main() {
         try { const { learn } = await import('../src/map.mjs'); learn(p, flags.learned, who()); learned = '\n  Learned note added to the map (Z/MAP.md).'; }
         catch (e) { if (!['EACCES', 'EROFS', 'EPERM'].includes(e.code)) throw e; const { leavePending } = await import('../src/save.mjs'); leavePending(p, { why: '', who: who(), learned: flags.learned }); learned = '\n  Z is not writable from here: the learned note waits in Y for the auto-saver.'; }
       }
-      try { r = save(p, { why, who: who(), only, authorOnly, report }); }
+      try { r = save(p, { why, who: who(), only, authorOnly, mineOnly, report }); }
       catch (e) {
         if (!['EACCES', 'EROFS', 'EPERM'].includes(e.code)) throw e;
         const { leavePending } = await import('../src/save.mjs');
-        leavePending(p, { why, who: who(), only, authorOnly });
+        leavePending(p, { why, who: who(), only, authorOnly, mineOnly });
         return out({ pending: true, why, ...namedJson() }, `Z can't be written from here (a sandbox?), so your note is waiting in Y.\n  The auto-saver turns it into a receipt within 15 minutes: "${why}"` + namedNote());
       }
-      if (!r && authorOnly && report?.foreign?.length) {
-        const left = report.foreign.map(x => x.file);
-        return out({ kept: false, left }, `Nothing signed by ${author} to keep; ${left.length} unsaved file${left.length === 1 ? '' : 's'} belong${left.length === 1 ? 's' : ''} to other agents.` + splitNote() + learned);
+      if (!r && (authorOnly || mineOnly) && (report?.foreign?.length || (mineOnly && report?.unsignedFiles?.length))) {
+        const left = [...(report.foreign ?? []).map(x => x.file), ...(mineOnly ? (report.unsignedFiles ?? []) : [])];
+        return out({ kept: false, left }, `Nothing signed by ${author} to keep; ${left.length} unsaved file${left.length === 1 ? '' : 's'} left unsaved.` + splitNote() + learned);
       }
       return out(r ? { ...r, ...namedJson() } : r, (r ? `Kept: ${r.id} — ${r.title}\n  ${r.changed.length} changed · ${r.added.length} added · ${r.removed.length} removed\n  Undo with: xyz undo ${r.id}${r.named?.length ? `\n  Named in, kept from now on ("named" in ${p.home}/xyz.json): ${r.named.join(' · ')}` : ''}` : 'Nothing changed since the last receipt; nothing to keep.') + splitNote() + namedNote() + learned);
     }
@@ -252,7 +281,17 @@ async function main() {
         : [here(named(rest))];
       return pruneCli({ projects, flags, out });
     }
-    case 'watch': { const { watchOnce } = await import('../src/watch.mjs'); const rs = watchOnce({ who: flags.who || 'xyz-watch' }); return out(rs, rs.map(r => `${r.project}: ${r.error ? `⚠ ${r.error}` : r.receipt ? `kept ${r.receipt.id} (${r.receipt.title})` : 'no change'}`).join('\n') || 'No projects yet.'); }
+    case 'watch': {
+      let settleMs = null;
+      if (flags.settle !== undefined) {
+        const m = String(flags.settle).match(/^(\d+(?:\.\d+)?)\s*(ms|s|m|h)?$/);
+        if (!m) fail('--settle takes a time like --settle=60s, --settle=2m or --settle=0');
+        settleMs = Number(m[1]) * ({ ms: 1, s: 1e3, m: 6e4, h: 3.6e6 }[m[2] ?? 's']);
+      }
+      const { watchOnce } = await import('../src/watch.mjs');
+      const rs = watchOnce({ who: flags.who || 'xyz-watch', settleMs });
+      return out(rs, rs.map(r => `${r.project}: ${r.error ? `⚠ ${r.error}` : r.receipt ? `kept ${r.receipt.id} (${r.receipt.title})` : 'no change'}`).join('\n') || 'No projects yet.');
+    }
     default: {
       // a project by name, in as many words as you like: xyz cyclops cli → CyclopsCLI
       const name = [cmd, ...rest].join(' ');

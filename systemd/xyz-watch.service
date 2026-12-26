@@ -5,4 +5,4 @@ Description=XYZ auto-saver: keep every project that changed
 Type=oneshot
 Nice=10
 IOSchedulingClass=idle
-ExecStart=@NODE@ @XYZ_HOME@/bin/xyz.mjs watch
+ExecStart=@NODE@ @XYZ_HOME@/bin/xyz.mjs watch --settle=60s

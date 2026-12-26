@@ -4,7 +4,7 @@ import { resolveProject } from './project.mjs';
 import { arrive } from './map.mjs';
 import { liveInfo } from './view.mjs';
 import { changesNow } from './save.mjs';
-import { laneHere, laneLines } from './lane.mjs';
+import { laneHere, laneLines, laneOverlapLines } from './lane.mjs';
 import { suiteLines } from './suite.mjs';
 import { benchHud } from './bench.mjs';
 
@@ -17,7 +17,7 @@ export function arriveCli({ query, flags, out, fail }) {
     const live = lv.current ? `Live: ${lv.label ?? lv.current} (xyz promote / xyz rollback)` : 'Live: nothing promoted yet';
     let unsaved = null;
     try { const c = changesNow(p), n = c.added.length + c.removed.length + c.changed.length; unsaved = n ? `Unsaved in Y: ${n} file${n === 1 ? '' : 's'} since the last receipt (xyz shows which)` : 'Unsaved in Y: nothing'; } catch {}
-    let lanes = []; try { lanes = laneLines(p); } catch {}
+    let lanes = []; try { lanes = [...laneLines(p), ...laneOverlapLines(p)]; } catch {}
     let here = null; try { here = laneHere(); } catch {}
     let text = arrive(p, { unsaved, live });
     const extra = [];

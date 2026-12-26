@@ -29,9 +29,11 @@ function lastSavedAt(z, rels) {
   } catch {}
   return saved;
 }
-/** Who last edited each file since it was last saved (or since `since` when `rels` is omitted). */
-export function lastWriters(z, since = 0, rels = null) {
-  const who = new Map();
+/** Who last edited each file since it was last saved (or since `since` when `rels` is omitted).
+ *  When `currentFiles` is given, a touch whose recorded file mtime/size (or timestamp) has since been
+ *  overwritten by an unsigned edit is dropped so the earlier signer doesn't claim someone else's edit. */
+export function lastWriters(z, since = 0, rels = null, currentFiles = null) {
+  const latest = new Map();
   const wanted = rels ? new Set(rels) : null;
   const saved = wanted ? lastSavedAt(z, wanted) : null;
   try {
@@ -39,11 +41,25 @@ export function lastWriters(z, since = 0, rels = null) {
       if (!l) continue;
       try {
         const t = JSON.parse(l);
-        if (wanted) { if (wanted.has(t.rel) && t.at > (saved.get(t.rel) ?? 0)) who.set(t.rel, t.who); }
-        else if (t.at > since) who.set(t.rel, t.who);
+        if (wanted) { if (wanted.has(t.rel) && t.at > (saved.get(t.rel) ?? 0)) latest.set(t.rel, t); }
+        else if (t.at > since) latest.set(t.rel, t);
       } catch {}
     }
   } catch {}
+  const who = new Map();
+  for (const [rel, t] of latest) {
+    if (currentFiles && rel in currentFiles) {
+      const cur = currentFiles[rel];
+      if (cur && !cur.link) {
+        if (typeof t.mtimeMs === 'number') {
+          if ((cur.mtimeMs ?? 0) > t.mtimeMs + 10 || (typeof t.size === 'number' && cur.size !== t.size)) continue;
+        } else if (typeof cur.mtimeMs === 'number' && cur.mtimeMs > t.at + 2000) {
+          continue;
+        }
+      }
+    }
+    who.set(rel, t.who);
+  }
   return who;
 }
 /** Does an edit-hook signature `writer` belong to `me`?
@@ -55,7 +71,12 @@ export function sameAuthor(writer, me) {
   if (w === m) return true;
   return !m.includes('-') && w.startsWith(`${m}-`);
 }
-export function recordTouch(z, rel, who) { appendFileSync(join(z, TOUCHES), JSON.stringify({ at: Date.now(), rel, who }) + '\n'); }
+export function recordTouch(z, rel, who, meta = null) {
+  const row = { at: Date.now(), rel, who };
+  if (meta && typeof meta.mtimeMs === 'number') row.mtimeMs = meta.mtimeMs;
+  if (meta && typeof meta.size === 'number') row.size = meta.size;
+  appendFileSync(join(z, TOUCHES), JSON.stringify(row) + '\n');
+}
 
 export function loadSnapshot(z, id) {
   if (!id) return { id: null, files: {} };
@@ -108,12 +129,13 @@ const titleFor = (kind, why, n) => kind === 'auto' ? `Saved by itself: ${n} file
 const PENDING = '.xyz-pending.jsonl';
 
 /** For agents whose sandbox can write Y but not Z: leave the save as a note in Y for the auto-saver. */
-export function leavePending(p, { why, who, learned = null, only = null, authorOnly = false }) {
+export function leavePending(p, { why, who, learned = null, only = null, authorOnly = false, mineOnly = false }) {
   appendFileSync(join(p.y, PENDING), JSON.stringify({
     at: Date.now(), who, why,
     ...(learned ? { learned } : {}),
     ...(only ? { only } : {}),
     ...(authorOnly ? { authorOnly: true } : {}),
+    ...(mineOnly ? { mineOnly: true } : {}),
   }) + '\n');
 }
 
@@ -129,8 +151,10 @@ function claimPending(p) {
 /** Snapshot Y with a receipt. Returns null when nothing changed (unless force, e.g. adopt/convert).
  *  only: keep just these paths (everything else stays as the last snapshot had it, still unsaved).
  *  authorOnly: in a busy Y, keep only files signed by `who` (or unsigned), leaving others' signed files unsaved.
- *  report: optional object populated with `{ foreign: [{ file, by }], unsigned }` under the Z lock. */
-export function save(p, { why = '', who = 'agent', kind = 'save', title = null, force = false, note = null, extra = {}, only = null, authorOnly = false, report = null } = {}) {
+ *  mineOnly: strict signed-only mode — keep only files explicitly signed by `who`, leaving both foreign and unsigned files unsaved.
+ *  settleMs: for auto saves, skip files (and their signer's whole group) modified within the last `settleMs` ms so active edits aren't sliced in half.
+ *  report: optional object populated with `{ foreign: [{ file, by }], unsigned, unsignedFiles }` under the Z lock. */
+export function save(p, { why = '', who = 'agent', kind = 'save', title = null, force = false, note = null, extra = {}, only = null, authorOnly = false, mineOnly = false, settleMs = 0, report = null } = {}) {
   return withLock(p.z, () => {
     let pendingLast = null;
     const pending = kind === 'auto' ? claimPending(p) : null;
@@ -140,7 +164,7 @@ export function save(p, { why = '', who = 'agent', kind = 'save', title = null, 
       if (saves.length) {
         const pendingNote = 'Kept by the auto-saver from a note the agent left in Y (its sandbox could not write Z).';
         try {
-          if (saves.every(x => !x.only && !x.authorOnly)) {
+          if (saves.every(x => !x.only && !x.authorOnly && !x.mineOnly)) {
             const whos = [...new Set(saves.map(x => x.who || 'agent'))];
             const r = save(p, { why: saves.map(x => x.why).join('; '), who: whos.join(' + '), kind: 'save', force: true, note: pendingNote });
             pending.done(); return r;
@@ -148,8 +172,9 @@ export function save(p, { why = '', who = 'agent', kind = 'save', title = null, 
           for (const x of saves) {
             const r = save(p, {
               why: x.why, who: x.who || 'agent', kind: 'save',
-              only: x.only ?? null, authorOnly: Boolean(x.authorOnly && !x.only),
-              force: !x.only && !x.authorOnly, note: pendingNote,
+              only: x.only ?? null, authorOnly: Boolean(x.authorOnly && !x.only && !x.mineOnly),
+              mineOnly: Boolean(x.mineOnly && !x.only),
+              force: !x.only && !x.authorOnly && !x.mineOnly, note: pendingNote,
             });
             if (r) pendingLast = r;
           }
@@ -164,29 +189,47 @@ export function save(p, { why = '', who = 'agent', kind = 'save', title = null, 
     if (namedIn.length) c = changesNow(p);
     const dirty = [...c.added, ...c.changed, ...c.removed];
     if (kind === 'auto' && !only && !force) {
+      const now = Date.now();
+      const isHot = rel => {
+        if (!(settleMs > 0)) return false;
+        const f = c.files[rel];
+        return Boolean(f && !f.link && typeof f.mtimeMs === 'number' && (now - f.mtimeMs) < settleMs);
+      };
       // one receipt per agent, by who last edited each file, so one agent's work can be undone alone
-      const writers = lastWriters(p.z, c.last?.at ?? 0, dirty), groups = new Map();
+      const writers = lastWriters(p.z, c.last?.at ?? 0, dirty, c.files), groups = new Map();
       for (const rel of dirty) { const w = writers.get(rel); if (w) groups.set(w, [...(groups.get(w) ?? []), rel]); }
       if (groups.size) {
         let last = pendingLast;
-        for (const [w, rels] of groups) last = save(p, { kind: 'auto', who: w, only: rels, title: `Saved by itself: ${w}'s ${rels.length} file${rels.length === 1 ? '' : 's'}` }) ?? last;
+        const keptAuthors = [];
+        for (const [w, rels] of groups) {
+          if (rels.some(isHot)) continue; // keep an active author's group atomic until edits settle
+          const r = save(p, { kind: 'auto', who: w, only: rels, title: `Saved by itself: ${w}'s ${rels.length} file${rels.length === 1 ? '' : 's'}` });
+          if (r) { last = r; keptAuthors.push(w); }
+        }
         const rest = dirty.filter(r => !writers.has(r));
+        if (!rest.length || rest.some(isHot)) return last;
         // Saying which work was signed keeps this receipt honest: its unsigned files are here for safety, not because
         // the watcher wrote them, and the next agent can see whose receipts to look for instead.
-        const restNote = rest.length ? `Signed work kept apart: ${[...groups.keys()].join(', ')}. ${rest.length} file${rest.length === 1 ? '' : 's'} carried no edit-hook signature, so they are kept with ${who} — sign edits per agent (xyz touch --hook --who <name>) to keep each agent's work undoable alone.` : null;
-        return save(p, { kind: 'auto', who, only: rest, ...(restNote ? { note: restNote } : {}) }) ?? last;
+        const apart = [...groups.keys()];
+        const restNote = `Signed work kept apart: ${apart.join(', ')}. ${rest.length} file${rest.length === 1 ? '' : 's'} carried no edit-hook signature, so they are kept with ${who} — sign edits per agent (xyz touch --hook --who <name>) to keep each agent's work undoable alone.`;
+        return save(p, { kind: 'auto', who, only: rest, note: restNote }) ?? last;
       }
+      if (settleMs > 0 && dirty.some(isHot)) return pendingLast;
     }
-    if (!only && !force && (authorOnly || report)) {
-      const writers = lastWriters(p.z, c.last?.at ?? 0, dirty);
+    if (!only && !force && (authorOnly || mineOnly || report)) {
+      const writers = lastWriters(p.z, c.last?.at ?? 0, dirty, c.files);
       const foreign = dirty.filter(rel => writers.has(rel) && !sameAuthor(writers.get(rel), who)).map(rel => ({ file: rel, by: writers.get(rel) }));
       const foreignSet = new Set(foreign.map(x => x.file));
-      const mine = dirty.filter(rel => !foreignSet.has(rel));
+      const unsignedFiles = dirty.filter(rel => !writers.has(rel));
+      const mine = mineOnly
+        ? dirty.filter(rel => writers.has(rel) && sameAuthor(writers.get(rel), who))
+        : dirty.filter(rel => !foreignSet.has(rel));
       if (report) {
         report.foreign = foreign;
-        report.unsigned = authorOnly ? mine.filter(rel => !writers.has(rel)).length : 0;
+        report.unsigned = authorOnly ? unsignedFiles.length : 0;
+        report.unsignedFiles = (authorOnly || mineOnly) ? unsignedFiles : [];
       }
-      if (authorOnly) only = mine;
+      if (authorOnly || mineOnly) only = mine;
     }
     let files = c.files, d = c;
     if (only) {
