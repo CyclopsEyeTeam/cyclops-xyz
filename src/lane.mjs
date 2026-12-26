@@ -13,7 +13,7 @@ import { putBlob, getBlob } from './store.mjs';
 import { withLock } from './lock.mjs';
 import * as SAVE from './save.mjs';
 const { latestSnapshot, writeSnapshot } = { latestSnapshot: (...a) => SAVE.latestSnapshot(...a), writeSnapshot: (...a) => SAVE.writeSnapshot(...a) };
-import { nextId, writeReceipt } from './receipts.mjs';
+import { nextId, writeReceipt, getReceipt, listReceipts } from './receipts.mjs';
 import { openProject, markOf } from './project.mjs';
 
 const LINKED = ['node_modules', '.venv', 'venv'];
@@ -180,32 +180,139 @@ function syncLane(p, l, target, mine, keepMine) {
   for (const [rel, f] of Object.entries(target)) if (!keepMine.has(rel) && !eq(mine[rel], f)) writeEntry(l.path, rel, f, p.z);
 }
 
-/** What X would be with only this lane's work added: what is live now (or Y where the lane started, if nothing is
- *  live yet) plus the lane's own changes, merged line by line where live has moved on since the lane started.
- *  Nothing is written to Y or the lane. Throws, naming the files, when it can't be made cleanly. */
-export function laneOnLive(p, l, live) {
-  l = getLane(p, l.id);
-  if (l.status !== 'open') throw new Error(`lane ${l.id} is ${l.status}${l.receipt ? ` (${l.receipt})` : ''}; promote Y instead`);
-  if (!laneAlive(l)) throw new Error(`lane ${l.id}'s folder is missing (${l.path}); nothing went live`);
-  const left = unresolved(l);
-  if (left.length) throw new Error(`lane ${l.id} still has clashes to settle first:\n  ${left.join('\n  ')}`);
-  const base = filesOf(p, l, 'base'), mine = laneNow(p, l);
-  if (!Object.keys(mine).length && Object.keys(base).length) throw new Error(`lane ${l.id} looks empty; refusing to make live a lane that would remove everything`);
-  const d = diff(base, mine), touched = [...d.added, ...d.changed, ...d.removed];
-  if (!touched.length) throw new Error(`lane ${l.id} has no changes yet; nothing to make live`);
-  const from = live ?? base, files = { ...from }, clashes = [];
-  for (const rel of touched) {
-    const b = base[rel], m = mine[rel], t = from[rel];
-    if (eq(t, m)) continue;
-    if (eq(t, b)) { if (m) files[rel] = m; else delete files[rel]; continue; }
-    if (b?.hash && m?.hash && t?.hash && [b, m, t].every(e => isText(getBlob(p.z, e.hash)))) {
-      const r = merge3(p.z, b, m, t, ['live', `${l.id} (${l.who})`]);
-      if (r?.clean) { files[rel] = { hash: putBlob(p.z, r.buf), mode: m.mode }; continue; }
+/** What a lane started from and what it has now: its base and its own files (open: read from the lane folder;
+ *  landed: its last checkpoint, or, for a lane with no checkpoint files, rebuilt from its land receipt). */
+function laneParts(p, l) {
+  const base = filesOf(p, l, 'base');
+  if (l.status === 'open') return { base, mine: laneNow(p, l) };
+  try { return { base, mine: filesOf(p, l, 'checkpoint') }; } catch {}
+  const r = l.receipt ? getReceipt(p.z, l.receipt) : null;
+  if (!r?.snapshot) return null;
+  let before = {}, after;
+  try { before = r.before ? SAVE.loadSnapshot(p.z, r.before).files : {}; } catch {}
+  try { after = SAVE.loadSnapshot(p.z, r.snapshot).files; } catch { return null; }
+  const rels = [...(r.added ?? []), ...(r.changed ?? []), ...(r.removed ?? [])];
+  const pick = src => Object.fromEntries(rels.filter(rel => rel in src).map(rel => [rel, src[rel]]));
+  return { base: pick(before), mine: pick(after) };
+}
+
+const rnum = id => Number(String(id).replace(/^r-/, '')) || 0;
+const ridOf = x => /^\d+$/.test(String(x)) ? `r-${String(x).padStart(4, '0')}` : String(x);
+
+/** Ids of saved receipts not in the live snapshot: walk Y's saved chain back from its head to the live snapshot —
+ *  or, for a live version made from live + lanes, to the saved snapshot it was built on. null when nothing is
+ *  live, or live isn't on the chain (callers then fall back to comparing files). */
+function pendingReceipts(p, liveSnap, rs) {
+  let headId = null; try { headId = readFileSync(join(p.z, 'head'), 'utf8').trim() || null; } catch {}
+  if (!liveSnap || !headId) return null;
+  const chain = new Map(); // snapshot id -> the receipt that saved it as Y's state (promote/rollback receipts repeat a snapshot)
+  for (const r of rs) if (r.snapshot && r.kind !== 'promote' && r.kind !== 'rollback' && !chain.has(r.snapshot)) chain.set(r.snapshot, r);
+  const anchor = id => {
+    const seen = new Set();
+    while (id && !seen.has(id)) {
+      if (chain.has(id)) return id;
+      seen.add(id);
+      id = rs.find(r => r.kind === 'promote' && r.snapshot === id)?.before ?? null;
     }
-    clashes.push(rel);
+    return null;
+  };
+  const stop = anchor(liveSnap);
+  if (!stop) return null;
+  const pending = new Set();
+  let s = headId;
+  for (let guard = 0; s && s !== stop; guard++) {
+    if (guard > 100000) return null;
+    const r = chain.get(s);
+    if (!r) return null;
+    pending.add(r.id);
+    s = r.before;
   }
-  if (clashes.length) throw new Error(`nothing went live: ${l.id} changes ${clashes.length === 1 ? 'a file' : `${clashes.length} files`} that also changed in what's live since the lane started (${clashes.slice(0, 5).join(', ')}${clashes.length > 5 ? ', …' : ''}). Land it into Y (xyz land), then promote Y.`);
-  return { files, touched, lane: l };
+  return s === stop ? pending : null;
+}
+
+/** Is every change of this lane (base -> mine) already in the live files? Each touched file must either match
+ *  live exactly or merge onto live cleanly into exactly what live has (a lane promoted together with others). */
+function laneAlreadyLive(p, base, mine, touched, liveFiles) {
+  for (const rel of touched) {
+    const b = base[rel], m = mine[rel], t = liveFiles[rel];
+    if (eq(t, m)) continue;
+    if (!t) return false;
+    if (!b?.hash || !m?.hash || !t?.hash || ![b, m, t].every(e => isText(getBlob(p.z, e.hash)))) return false;
+    const r = merge3(p.z, b, m, t, ['live', 'lane']);
+    if (!r?.clean || !r.buf.equals(getBlob(p.z, t.hash))) return false;
+  }
+  return true;
+}
+
+/** Lanes whose work is not in live X yet: landed lanes still waiting in Y (in the order they landed), then open
+ *  lanes with changes. Each entry is { lane, touched, unresolved }. */
+export function promoteCandidates(p) {
+  let liveSnap = null; try { liveSnap = basename(readlinkSync(join(p.x, 'current'))).replace(/\.xyz$/, ''); } catch {}
+  let liveFiles = null; try { if (liveSnap) liveFiles = SAVE.loadSnapshot(p.z, liveSnap).files; } catch {}
+  const rs = listReceipts(p.z); // newest first
+  const pending = pendingReceipts(p, liveSnap, rs);
+  const out = [];
+  for (const l of listLanes(p, { all: true })) {
+    if (l.status !== 'open' && l.status !== 'landed') continue;
+    if (l.status === 'open' && !laneAlive(l)) continue;
+    const rid = l.status === 'landed' && l.receipt ? ridOf(l.receipt) : null;
+    if (l.status === 'landed') {
+      if (!rid) continue;
+      if (pending && !pending.has(rid)) continue; // landed before what's live (or superseded by it): already live
+    }
+    let parts; try { parts = laneParts(p, l); } catch { continue; }
+    if (!parts) continue;
+    const d = diff(parts.base, parts.mine), touched = [...d.added, ...d.changed, ...d.removed];
+    if (!touched.length) continue;
+    if (liveFiles && laneAlreadyLive(p, parts.base, parts.mine, touched, liveFiles)) continue; // already live
+    if (l.status === 'landed') out.push({ lane: l, touched, unresolved: [], order: rnum(rid) });
+    else out.push({ lane: l, touched, unresolved: unresolved(l), order: Infinity });
+  }
+  return out.sort((a, b) => (a.order === b.order ? a.lane.n - b.lane.n : a.order - b.order)).map(({ lane, touched, unresolved }) => ({ lane, touched, unresolved }));
+}
+
+/** What X would be with only these lanes' work added: what is live now (or where the first lane started, if nothing
+ *  is live yet) plus each lane's own changes — open lanes from their folder, landed lanes from their last kept state —
+ *  merged line by line where live has moved on since. Nothing is written to Y or to any lane. Throws, naming the
+ *  files, when it can't be made cleanly. */
+export function lanesOnLive(p, lanes, live) {
+  if (!lanes?.length) throw new Error('no lanes given');
+  const infos = lanes.map(given => {
+    const l = getLane(p, given.id ?? given);
+    if (l.status === 'open') {
+      if (!laneAlive(l)) throw new Error(`lane ${l.id}'s folder is missing (${l.path}); nothing went live`);
+      const left = unresolved(l);
+      if (left.length) throw new Error(`lane ${l.id} still has clashes to settle first:\n  ${left.join('\n  ')}`);
+    } else if (l.status !== 'landed') throw new Error(`lane ${l.id} is ${l.status}${l.receipt ? ` (${l.receipt})` : ''}; promote Y instead`);
+    const parts = laneParts(p, l);
+    if (!parts) throw new Error(`lane ${l.id} has no kept state to make live; promote Y instead`);
+    const { base, mine } = parts;
+    if (!Object.keys(mine).length && Object.keys(base).length) throw new Error(`lane ${l.id} looks empty; refusing to make live a lane that would remove everything`);
+    const d = diff(base, mine), touched = [...d.added, ...d.changed, ...d.removed];
+    if (!touched.length) throw new Error(`lane ${l.id} has no changes yet; nothing to make live`);
+    return { lane: l, base, mine, touched };
+  });
+  const from = live ?? infos[0].base, files = { ...from }, clashes = [];
+  for (const { lane: l, base, mine, touched } of infos) {
+    for (const rel of touched) {
+      const b = base[rel], m = mine[rel], t = files[rel];
+      if (eq(t, m)) continue;
+      if (eq(t, b)) { if (m) files[rel] = m; else delete files[rel]; continue; }
+      if (b?.hash && m?.hash && t?.hash && [b, m, t].every(e => isText(getBlob(p.z, e.hash)))) {
+        const r = merge3(p.z, b, m, t, ['live', `${l.id} (${l.who})`]);
+        if (r?.clean) { files[rel] = { hash: putBlob(p.z, r.buf), mode: m.mode }; continue; }
+      }
+      clashes.push([l.id, rel]);
+    }
+  }
+  if (clashes.length) {
+    const ids = [...new Set(clashes.map(c => c[0]))], rels = [...new Set(clashes.map(c => c[1]))];
+    const list = `${rels.slice(0, 5).join(', ')}${rels.length > 5 ? ', …' : ''}`;
+    throw new Error(ids.length === 1
+      ? `nothing went live: ${ids[0]} changes ${rels.length === 1 ? 'a file' : `${rels.length} files`} that also changed in what's live since the lane started (${list}). Land it into Y (xyz land), then promote Y.`
+      : `nothing went live: ${ids.join(', ')} change ${rels.length === 1 ? 'a file' : `${rels.length} files`} that also changed in what's live since the lanes started (${list}). Land them into Y (xyz land), then promote Y (or pick other lanes).`);
+  }
+  return { files, touched: [...new Set(infos.flatMap(i => i.touched))], lanes: infos };
 }
 
 /** Note on the lane that its work is live (so a promote of Y, which doesn't have it yet, can warn). */

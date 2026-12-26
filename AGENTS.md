@@ -39,7 +39,7 @@ version-control ceremony: never ask them about commits, staging, branches or sav
   Same lines changed on both sides are marked `<<<<<<<` / `>>>>>>>` in the file; for files that can't be merged
   line by line, Y's version sits next to yours as `<file>.Y-L2`: keep what you want, then delete that file.
   `xyz land` refuses until every clash is settled.
-- To make only your lane's work live: `xyz promote` inside the lane (live + your changes, checked on that copy). Land it afterwards so Y has it too.
+- To make only your lane's work live: `xyz promote` inside the lane, or `xyz promote L3 L4` from Y (live + only those lanes' changes, open or landed, checked on that copy). Land it afterwards so Y has it too.
 - `xyz lanes` shows who is working where, whether Y moved on, and any overlapping files across lanes and Y. `xyz drop --yes` abandons a lane (its last state stays in Z).
 - To hand work to another agent without touching Y or Z, put it on the **bench**: the transient counter in
   `<project home>/.xyz/bench/`, no lock and no ceremony. `xyz bench drop <file> --title "..." --from <you>`
@@ -74,8 +74,13 @@ version-control ceremony: never ask them about commits, staging, branches or sav
 
 **Going live, pruning, and undoing**
 - `xyz promote` runs the project's check and makes Y the live version in X; `xyz rollback` goes back.
-  When other agents are working, use `xyz promote --saved`: it ships only what is kept (landed or saved),
-  never someone's half-done files in Y, and runs the check on that exact copy.
+  When lanes hold work that isn't live yet (landed lanes waiting in Y, or open lanes with changes), a plain
+  `xyz promote` lists them and asks which lanes to take — on a terminal it prompts (numbers or ids, `a` for all of Y,
+  `n` for nothing); in a script or agent it exits 1 with the same list and the commands to use.
+  Name the lanes instead: `xyz promote L5 L7` ships what's live plus only those lanes' work, so nobody else's Y
+  work rides along; `xyz promote --yes` (with `--saved` too) is the old promote-all-of-Y without asking; `--saved`
+  ships only what is kept, checked on that exact copy; `xyz promote r-0042` ships that receipt's state. A lane
+  promote leaves Y and its head alone until the lane lands.
   Add `--check="<cmd>"` to run a targeted check, or `--no-check` when you already verified or only changed docs/text (`skipCheckOnly` in `xyz.json` auto-skips on doc-only edits).
   Only do this when you were asked to make something live.
 - `xyz prune [project] [--all] [--keep=3] [--dry-run]` clears old live versions in `X/versions/`, keeping the latest + 2 behind (Z memory stays untouched so older versions can still be rebuilt).

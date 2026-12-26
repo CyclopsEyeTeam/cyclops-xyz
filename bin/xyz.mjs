@@ -40,9 +40,11 @@ const HELP = `xyz — keep your work as X (live), Y (source) and Z (memory)
   xyz test [files]         run the project's tests side by side; files unchanged since they passed count from the buffer
                            (--changed: only tests affected by changed files · --full, --bail, --jobs N, --log FILE; see xyz help test)
                            (--remote: on another machine over SSH or a Boat, set in xyz.json tests.remote · --local: never remote)
-  xyz promote              check Y, then make it the live version in X
-                           (--saved: only what's kept, checked on that copy · xyz promote r-0042: that receipt's state
-                            · xyz promote L7, or xyz promote inside a lane: what's live + only that lane's work
+  xyz promote              check Y, then make it the live version in X. When lanes hold work that isn't live yet it
+                           lists them and asks which lanes to take — so nobody else's work rides along
+                           (xyz promote L7 L9: only those lanes' work on top of live, open or landed
+                            · xyz promote r-0042: that receipt's state · --saved: only what's kept, checked on that copy
+                            · --yes: all of Y as it is, no asking · xyz promote inside a lane: that lane's work
                             · --check="<cmd>": run a targeted check · --no-check: skip the full check
                             · --recheck: run the check even when a green xyz test already passed on exactly this tree)
                            A green whole-suite xyz test on exactly the content being promoted stands in for the check
@@ -276,10 +278,7 @@ async function main() {
     }
     case 'try': { const { tryCli } = await import('../src/try.mjs'); return tryCli({ p: here(null), rest, flags, who: who(), out, fail }); }
     case 'promote': case 'rollback': {
-      if (cmd === 'promote' && !flags.saved && !rest[0]) {
-        const { listLanes } = await import('../src/lane.mjs'); const p = here(null), open = listLanes(p);
-        if (open.length) console.error(`xyz: note — ${open.length} lane${open.length === 1 ? ' is' : 's are'} still open (${open.map(l => l.id).join(', ')}); their work isn't in Y yet. Use --saved to promote only what's kept.`);
-      } const L = await import('../src/live.mjs'); return L[`${cmd}Cli`]({ p: here(null), rest, flags, who: who(), out, fail }); }
+      const L = await import('../src/live.mjs'); return L[`${cmd}Cli`]({ p: here(null), rest, flags, who: who(), out, fail }); }
     case 'prune': {
       const { pruneCli } = await import('../src/live.mjs');
       const projects = flags.all

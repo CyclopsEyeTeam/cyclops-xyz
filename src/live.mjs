@@ -138,24 +138,28 @@ function spawnCheck(cmd, { cwd, env }) {
 
 /** saved: promote what is already kept (no sweep of Y, so other agents' unsaved work never ships),
  *  and run the check on that exact copy instead of on Y. from: a receipt id whose snapshot to promote.
+ *  lane / lanes: make what's live now + only these lanes' work the next version (open lanes from their folder,
+ *  landed lanes from their last kept state), leaving Y and its head alone.
  *  skipCheck: skip p.config.check (recorded honestly in the receipt). Also skipped automatically when
  *  p.config.skipCheckOnly globs match every file changed vs current live X, or when a green whole-suite
  *  xyz test already passed on exactly this content (recheck forces the check anyway).
  *  The project lock is held only to pick what to promote and to switch X — never during the check, which
  *  can take a long time — so other agents can keep saving and landing meanwhile. */
-export function promote(p, { who = 'agent', saved = false, from = null, lane = null, force = false, skipCheck = false, checkCmd = null, recheck = false } = {}) {
-  const exact = saved || from || lane;
-  let laneInfo = null, baseLabel = null, liveFiles = null, liveAtStart = null;
+export function promote(p, { who = 'agent', saved = false, from = null, lane = null, lanes = null, force = false, skipCheck = false, checkCmd = null, recheck = false } = {}) {
+  const laneList = lanes?.length ? lanes : lane ? [lane] : null;
+  const exact = saved || from || laneList;
+  let laneInfos = null, baseLabel = null, liveFiles = null, liveAtStart = null;
   const snap = withLock(p.z, () => {
     const cur = current(p);
     liveAtStart = cur;
     liveFiles = cur ? loadSnapshot(p.z, cur).files : null;
-    if (lane) {
-      // X = what is live now + only this lane's changes, as its own snapshot (Y's head is left alone)
-      const { laneOnLive } = LANE;
-      laneInfo = laneOnLive(p, lane, liveFiles);
+    if (laneList) {
+      // X = what is live now + only these lanes' changes, as its own snapshot (Y's head is left alone)
+      const { files: lf, lanes: infos } = LANE.lanesOnLive(p, laneList, liveFiles);
+      laneInfos = infos;
       baseLabel = cur ? `v${versionNumber(p, cur)}` : 'Y where the lane started';
-      const id = writeSnapshot(p.z, laneInfo.files, Date.now(), { head: false, note: `${laneInfo.lane.id} on top of ${baseLabel}` });
+      const label = infos.map(i => i.lane.id).join(', ');
+      const id = writeSnapshot(p.z, lf, Date.now(), { head: false, note: `${label} on top of ${baseLabel}` });
       return loadSnapshot(p.z, id);
     }
     // a lane whose work is live but not landed: promoting Y (which doesn't have it yet) would take it back out
@@ -193,7 +197,8 @@ export function promote(p, { who = 'agent', saved = false, from = null, lane = n
   const checkNote = skipCheck ? '; check skipped (--no-check)' : checkCmd ? `; check: ${checkCmd}` : autoSkip ? `; check skipped (only ${changedVsLive.length} skipCheckOnly file${changedVsLive.length === 1 ? '' : 's'} changed)` : confirmed ? `; check skipped: the full suite already passed on exactly this tree (${confirmed.note})` : '';
   const changedEnv = changedVsLive.length ? { XYZ_PROMOTE_CHANGED: changedVsLive.join('\n') } : {};
   const version = snap.id, dir = join(p.x, 'versions', version);
-  const what = lane ? `promote ${lane.id}` : from ? `promote ${from}` : 'promote';
+  const laneIds = laneInfos ? laneInfos.map(i => i.lane.id) : null;
+  const what = laneIds ? `promote ${laneIds.join(', ')}` : from ? `promote ${from}` : 'promote';
   // Live can move while a check waits or runs (another agent's promote, same work or different). If the new live
   // snapshot already has everything this promote would ship, say so instead of calling the check a failure.
   const coversSnap = (now) => {
@@ -315,7 +320,7 @@ export function promote(p, { who = 'agent', saved = false, from = null, lane = n
           const m = movedAhead();
           rmSync(tmp, { recursive: true, force: true });
           if (m?.cov) return alreadyResult(m);
-          throw fail(c, lane ? ` on ${lane.id}'s copy` : ' on the saved copy');
+          throw fail(c, laneIds ? (laneIds.length === 1 ? ` on ${laneIds[0]}'s copy` : ` on the ${laneIds.join(', ')} copy`) : ' on the saved copy');
         }
       }
     }
@@ -332,9 +337,16 @@ export function promote(p, { who = 'agent', saved = false, from = null, lane = n
     switchTo(p, version);
     const rs = restart(p);
     const moved = before && before !== liveAtStart ? `; live moved to v${versionNumber(p, before)} during the check (this promote replaces it)` : '';
-    const what = laneInfo ? `lane ${laneInfo.lane.id} (${laneInfo.lane.who}, "${laneInfo.lane.why}": ${laneInfo.touched.length} file${laneInfo.touched.length === 1 ? '' : 's'}) on top of ${baseLabel}` : from ? `${from}'s state` : exact ? 'what was kept' : 'Y';
-    const r = receipt(p, who, 'promote', laneInfo ? `Made v${n} live from ${laneInfo.lane.id}` : `Made v${n} live`, `Promoted ${what} to X as v${n}${was}; ${rs.text}${checkNote}${moved}${laneInfo ? `. Y doesn't have it until ${laneInfo.lane.id} lands` : ''}`, version, before);
-    if (laneInfo) LANE.markLaneLive(p, laneInfo.lane.id, { version, receipt: r.id, at: r.at });
+    const laneText = i => `${i.lane.id} (${i.lane.who}, "${i.lane.why}": ${i.touched.length} file${i.touched.length === 1 ? '' : 's'})`;
+    const what = laneInfos
+      ? `${laneInfos.length === 1 ? `lane ${laneText(laneInfos[0])}` : `lanes ${laneInfos.map(laneText).join(' + ')}`} on top of ${baseLabel}`
+      : from ? `${from}'s state` : exact ? 'what was kept' : 'Y';
+    const openLanes = (laneInfos ?? []).filter(i => i.lane.status === 'open').map(i => i.lane.id);
+    const untilLanded = !openLanes.length ? '' : openLanes.length === 1 && laneIds.length === 1
+      ? `. Y doesn't have it until ${openLanes[0]} lands`
+      : `. Y doesn't have it until ${openLanes.join(', ')} land${openLanes.length === 1 ? 's' : ''}`;
+    const r = receipt(p, who, 'promote', laneInfos ? `Made v${n} live from ${laneIds.join(', ')}` : `Made v${n} live`, `Promoted ${what} to X as v${n}${was}; ${rs.text}${checkNote}${moved}${untilLanded}`, version, before);
+    for (const i of laneInfos ?? []) if (i.lane.status === 'open') LANE.markLaneLive(p, i.lane.id, { version, receipt: r.id, at: r.at });
     try { markNotesLive(p, { version, label: `v${n}`, files: snap.files }); } catch { /* the notes stay as they were written */ }
     appendFileSync(join(p.x, 'history.jsonl'), JSON.stringify({ at: r.at, kind: 'promote', version, before, receipt: r.id }) + '\n');
     return { ...r, label: `v${n}`, restartFailed: !rs.ok };
@@ -420,10 +432,90 @@ export function pruneVersions(p, { keep = 3, dryRun = false } = {}) {
   });
 }
 
-export function promoteCli({ p, who, out, rest = [], flags = {}, lane = null }) {
-  const arg = rest[0] ?? null;
-  if (!lane && arg && /^L\d+$/i.test(arg)) lane = LANE.getLane(p, arg.toUpperCase());
-  const r = promote(p, { who, saved: !!flags.saved, from: lane ? null : arg, lane, force: !!flags.yes, skipCheck: !!(flags['no-check'] || flags['skip-check']), checkCmd: typeof flags.check === 'string' ? flags.check : null, recheck: !!flags.recheck });
+const clip = (s, n) => { s = String(s ?? ''); return s.length > n ? `${s.slice(0, n - 1)}…` : s; };
+
+/** The lines that list the lanes waiting to go live: for the prompt on a terminal and the refusal in scripts. */
+export function laneMenu(cands, liveLabel, { saved = false } = {}) {
+  const rows = cands.map((c, i) => {
+    const l = c.lane;
+    const state = l.status === 'open'
+      ? (c.unresolved?.length ? `open · ⚠ ${c.unresolved.length} clash${c.unresolved.length === 1 ? '' : 'es'} to settle` : 'open · not in Y yet — only this lane goes live')
+      : 'landed · in Y, not live yet';
+    return `  ${String(i + 1).padStart(2)}) ${l.id.padEnd(5)} ${String(l.who ?? '').slice(0, 12).padEnd(12)}  "${clip(l.why, 46)}"  · ${c.touched.length} file${c.touched.length === 1 ? '' : 's'} · ${state}`;
+  });
+  return [
+    `Which lanes should go live?${liveLabel ? ` (${liveLabel} is live now)` : ''}`,
+    ...rows,
+    `  a) all of Y as it is now${saved ? ' that is kept (--saved: unsaved edits stay out)' : ''} — the old xyz promote, same as --yes`,
+    '  n) nothing (cancel)',
+  ];
+}
+
+/** Read a lane choice: numbers from the list or lane ids (1 2 · L5 L7), a=all of Y, n=nothing. */
+export function pickLanes(input, cands) {
+  const toks = String(input ?? '').toLowerCase().split(/[\s,]+/).filter(Boolean);
+  if (!toks.length) return { none: true };
+  if (toks.length === 1 && ['n', 'no', 'none', 'q', 'quit', 'cancel'].includes(toks[0])) return { none: true };
+  if (toks.some(t => ['a', 'all', 'y', 'yes'].includes(t))) return { all: true };
+  const picked = [];
+  for (const t of toks) {
+    const m = t.match(/^(l)?(\d+)$/);
+    let c = null;
+    if (m) {
+      const n = Number(m[2]);
+      c = m[1] ? cands.find(x => x.lane.id.toLowerCase() === `l${n}`)
+        : (n >= 1 && n <= cands.length ? cands[n - 1] : cands.find(x => x.lane.id.toLowerCase() === `l${n}`));
+    }
+    if (!c) return { bad: t };
+    if (!picked.includes(c)) picked.push(c);
+  }
+  picked.sort((a, b) => cands.indexOf(a) - cands.indexOf(b));
+  return picked.length ? { lanes: picked } : { none: true };
+}
+
+async function askLanes(cands, liveLabel, { saved, json, fail }) {
+  const lines = laneMenu(cands, liveLabel, { saved });
+  if (json || !process.stdin.isTTY || !process.stdout.isTTY)
+    fail(`${lines.join('\n')}\nName the lanes to go live: xyz promote ${cands.slice(0, 3).map(c => c.lane.id).join(' ')}${cands.length > 3 ? ' …' : ''}   ·   all of Y as it is: xyz promote --yes   ·   nothing: skip this command`);
+  const { createInterface } = await import('node:readline/promises');
+  console.log(lines.join('\n'));
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  let pick = null;
+  try {
+    for (let tries = 0; tries < 5 && !pick; tries++) {
+      const raw = (await rl.question('Lanes to make live — numbers or ids (e.g. 1 2), a = all of Y, n = nothing: ')).trim();
+      const p = pickLanes(raw, cands);
+      if (p.bad) { console.log(`  didn't understand "${p.bad}" — use a number from the list, a lane id like ${cands[0].lane.id}, a for all of Y, or n for nothing.`); continue; }
+      pick = p;
+    }
+  } finally { rl.close(); }
+  if (!pick) return fail('no lane picked; nothing was promoted.');
+  return pick;
+}
+
+export async function promoteCli({ p, who, out, rest = [], flags = {}, lane = null, fail }) {
+  const common = { who, saved: !!flags.saved, force: !!flags.yes, skipCheck: !!(flags['no-check'] || flags['skip-check']), checkCmd: typeof flags.check === 'string' ? flags.check : null, recheck: !!flags.recheck };
+  const args = rest.flatMap(s => String(s).split(',')).map(s => s.trim()).filter(Boolean);
+  let lanes = lane ? [lane] : null, from = null;
+  if (!lane) {
+    const laneIds = args.filter(a => /^L\d+$/i.test(a)).map(a => a.toUpperCase());
+    const other = args.filter(a => !/^L\d+$/i.test(a));
+    if (laneIds.length && other.length) throw new Error(`name lanes (xyz promote L5 L7) or a receipt (xyz promote r-0042), not both`);
+    if (laneIds.length) lanes = [...new Set(laneIds)].map(id => LANE.getLane(p, id));
+    else if (other.length > 1) throw new Error('one receipt at most: xyz promote r-0042 — or name lanes like xyz promote L5 L7');
+    else if (other.length === 1) from = other[0];
+  }
+  if (!lanes && !from) {
+    // lanes hold work that isn't live yet: ask which ones to take instead of sweeping every other agent's work in
+    const cands = LANE.promoteCandidates(p);
+    if (cands.length && !flags.yes) {
+      const cur = current(p);
+      const pick = await askLanes(cands, cur ? `v${versionNumber(p, cur)}` : null, { saved: !!flags.saved, json: !!flags.json, fail });
+      if (pick.none) return out(null, 'Nothing promoted.');
+      if (pick.lanes) lanes = pick.lanes.map(c => c.lane);
+    }
+  }
+  const r = promote(p, { ...common, from, lanes });
   if (r.alreadyLive) { out(r, `Already live: ${r.label}\n  ${r.why}`); return; }
   out(r, `Live now: ${r.label}\n  ${r.why}\n  Go back with: xyz rollback`); if (r.restartFailed) { console.error('xyz: the restart failed; see the receipt above'); process.exitCode = 1; } }
 export function rollbackCli({ p, who, out }) { const r = rollback(p, { who }); out(r, `Live now: ${r.label}\n  ${r.why}`); if (r.restartFailed) { console.error('xyz: the restart failed; see the receipt above'); process.exitCode = 1; } }

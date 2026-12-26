@@ -125,7 +125,7 @@ xyz convert ~/Documents/MyWebsite   # a git folder: keeps its story
 | `xyz lanes` / `xyz drop --yes` | Who is working where / close a lane without landing (kept in Z). |
 | `xyz bench drop <file>` / `grab <slot>` | Pass a report from a lane to the project chat, transiently: the counter lives in `.xyz/bench/`, runs out by chat turns, and `promote` keeps one in Z for good. |
 | `xyz changed` | Every unsaved file in Y and who last edited it. |
-| `xyz promote --saved` / `xyz promote r-0042` | Ship only what is kept (checked on that exact copy) / ship that receipt's state. |
+| `xyz promote --saved` / `xyz promote r-0042` / `xyz promote L5 L7` | Ship only what is kept (checked on that exact copy) / ship that receipt's state / ship what's live plus only those lanes' work. |
 | `xyz extract [project]` | X, Y and Z in one `.zip`, laid out as a project home: unzip it into `~/XYZ` to bring the project back with its whole memory. Goes to `~/XYZ/exports/` (or `--to <file or folder>`); `--with-live` adds the live version. |
 | `xyz list` | Every project, with its latest receipt. |
 | `xyz new <Name>` | Start a project with X, Y and Z (`--at <folder>` to make it somewhere else). |
@@ -136,7 +136,7 @@ xyz convert ~/Documents/MyWebsite   # a git folder: keeps its story
 | `xyz undo r-0042` | Reverse just that change (shows what it will do and asks; `--yes` for scripts). |
 | `xyz test [files]` | Run the project's tests side by side; a file unchanged since it last passed counts from the shared buffer (see below). `--remote` runs them on another machine over SSH (or a Boat sandbox). |
 | `xyz try "<command>"` | Run a command on a copy of Y in RAM (`/dev/shm`), then throw the copy away. |
-| `xyz promote` / `xyz rollback` | Make Y the live version in X / go back to the previous one. |
+| `xyz promote` / `xyz rollback` | Make Y (or the lanes you pick) the live version in X / go back to the previous one. |
 | `xyz watch` | Save every project that changed and refresh its map (the auto-saver runs this). |
 | `xyz help` | All of this, in the terminal. |
 
@@ -217,8 +217,18 @@ Each landing is one receipt signed by that agent, with only its files, and can b
 
 A lane can also go live on its own: `xyz promote` inside the lane (or `xyz promote L7` from anywhere) makes a
 version of what is live now plus only that lane's changes, checks that exact copy, and switches X to it. Other
-agents' work in Y doesn't ride along. Until the lane lands, Y doesn't have that work, so a plain promote of Y
-refuses (it would take it back out of X) and says which lane to land first.
+agents' work in Y doesn't ride along. Several lanes can be named at once (`xyz promote L7 L9`, comma or spaces):
+their work is composed on top of live in one version, a landed lane taken from its last kept state and an open
+lane from its folder. Until an open lane lands, Y doesn't have that work, so a plain promote of Y refuses (it would
+take it back out of X) and says which lane to land first.
+
+Because a plain `xyz promote` of Y would otherwise sweep every lane that landed since live, plus all saved work, into
+one version, it asks first whenever some lane's work isn't live yet. It lists the landed lanes waiting in Y and the
+open lanes with changes; on a terminal `xyz promote` shows the list and takes numbers or lane ids (`1 2`, `L7 L9`),
+`a` for all of Y, or `n` for nothing. In a script or an agent (no terminal) it exits 1 with the same list and the
+commands to run instead. `xyz promote --yes` (also with `--saved`) is the old promote-all-of-Y without asking,
+`xyz promote r-0042` ships that receipt's state as before, and lanes whose work is already live — alone, promoted
+together, or landed after being promoted — are not offered again. A lane promote leaves Y and its head alone.
 
 Promote checks and whole-suite `xyz test` runs take turns: one full check per project at a time, in the order
 they asked. A waiting one says whose check it is waiting for, and the test buffer makes the next check quick.
