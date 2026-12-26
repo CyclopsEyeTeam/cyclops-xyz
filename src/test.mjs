@@ -61,6 +61,7 @@ import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { RECORDER_IMPORT, RECORDER_URL } from './footprint.mjs';
 import { takeTurn, queueNow } from './queue.mjs';
+import { startOf } from './lock.mjs';
 import { remoteAsked, remoteWhenBusy, runRemote, localOnlyOf, targetOf } from './remote.mjs';
 import { scan, diff as diffTrees, treeHash } from './scan.mjs';
 import { latestSnapshot, loadSnapshot } from './save.mjs';
@@ -574,13 +575,44 @@ async function runSuite(s, { p, flags, who, fail }) {
   let interrupted = false;
   let finished = 0;
   const t0 = Date.now();
-  // The terminal gets failures and a line every tenth of the way; the log gets every file.
+  // A whole-suite run leaves what it is doing in Z/tests/running.json, so `xyz arrive`/`xyz lanes`/`xyz status` can say
+  // "Running: 120/728 files · 8 min in" while it runs. Removed when the run ends; a dead pid reads as nothing.
+  const isWhole = sameFiles(s.files, s.all);
+  const runningFile = path.join(s.status, 'running.json');
+  let runTree = null;
+  try { const lane = JSON.parse(fs.readFileSync(path.join(s.root, '.xyz-lane'), 'utf8')); if (lane?.id) runTree = `lane ${lane.id}`; } catch { /* not a lane */ }
+  runTree ??= s.root === s.p.y ? 'Y' : process.env.XYZ_CHECK_COPY ? 'check' : s.root;
+  const writeRunning = () => {
+    if (!isWhole) return;
+    try {
+      fs.mkdirSync(s.status, { recursive: true });
+      const tmp = `${runningFile}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify({ pid: process.pid, start: startOf(process.pid), who: who || null, version: process.env.XYZ_VERSION || null, tree: runTree, started: t0, files: s.files.length, total: toRun.length, done: finished, fromBuffer: fromBuffer.length, seconds: Math.round((Date.now() - t0) / 1000) }) + '\n');
+      fs.renameSync(tmp, runningFile);
+    } catch { /* best effort, like the status */ }
+  };
+  const clearRunning = () => {
+    if (!isWhole) return;
+    try {
+      const cur = JSON.parse(fs.readFileSync(runningFile, 'utf8'));
+      if (cur.pid === process.pid && cur.start === startOf(process.pid)) fs.rmSync(runningFile, { force: true });
+    } catch { /* already gone */ }
+  };
+  // The terminal gets failures and a line every tenth of the way (or every 15 s, whichever comes first); the log gets every file.
   const note = (line) => { if (log !== null) fs.writeSync(log, line + '\n'); };
+  const progressMs = Math.max(1, Number(process.env.XYZ_TEST_PROGRESS_S ?? 15)) * 1000;
+  let lastProgressAt = t0;
   const progress = () => {
     finished++;
     const step = Math.max(1, Math.round(toRun.length / 10));
-    if (finished % step === 0 || finished === toRun.length) console.log(`# ${finished}/${toRun.length} run · ${((Date.now() - t0) / 1000).toFixed(0)}s`);
+    const now = Date.now();
+    if (finished % step === 0 || finished === toRun.length || now - lastProgressAt >= progressMs) {
+      lastProgressAt = now;
+      console.log(`# ${finished}/${toRun.length} run · ${((now - t0) / 1000).toFixed(0)}s`);
+    }
+    writeRunning();
   };
+  writeRunning();
 
   const keep = (file, run, summary) => {
     const keys = readFootprint(run.footprint, toKey, s.recorder === 'strace' ? fromStrace(`${run.footprint}.strace`, s.root, run.ignore, run.nolist) : '');
@@ -732,6 +764,7 @@ async function runSuite(s, { p, flags, who, fail }) {
     seconds: Math.round((Date.now() - t0) / 1000), passed, interrupted,
   };
   writeStatus(s, who, result);
+  clearRunning();
 
   if (process.env.XYZ_TEST_KEEP === '1') say(`# kept ${work}`);
   else { try { fs.rmSync(work, { recursive: true, force: true }); } catch (error) { console.error(`# could not remove ${work}: ${error.message}`); } }

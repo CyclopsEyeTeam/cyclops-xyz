@@ -10,8 +10,9 @@ import { gone, startOf } from './lock.mjs';
 const pause = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const ago = at => { const m = Math.round((Date.now() - at) / 60000); return m < 1 ? 'just now' : `${m} min ago`; };
 
-/** Wait for this project's turn; returns a function that gives the turn back. `say` hears who we are waiting for. */
-export function takeTurn(p, { label, who = null, say = m => console.error(m), pollMs = 2000 } = {}) {
+/** Wait for this project's turn; returns a function that gives the turn back. `say` hears who we are waiting for,
+ *  and `watch` (when given) is asked on every poll: a changed answer is said once (e.g. live moved on while we wait). */
+export function takeTurn(p, { label, who = null, say = m => console.error(m), pollMs = 2000, watch = null } = {}) {
   if (process.env.XYZ_IN_TURN === p.home) return () => {};
   const dir = join(p.z, 'queue');
   mkdirSync(dir, { recursive: true });
@@ -20,7 +21,7 @@ export function takeTurn(p, { label, who = null, say = m => console.error(m), po
   const release = () => { try { unlinkSync(mine); } catch {} if (process.env.XYZ_IN_TURN === p.home) delete process.env.XYZ_IN_TURN; };
   const onExit = () => release();
   process.once('exit', onExit);
-  let told = null;
+  let told = null, watched = null;
   for (;;) {
     const line = readdirSync(dir).filter(n => n.endsWith('.json')).sort().map(n => {
       try { return { n, ...JSON.parse(readFileSync(join(dir, n), 'utf8')) }; } catch { return null; }
@@ -31,6 +32,7 @@ export function takeTurn(p, { label, who = null, say = m => console.error(m), po
     });
     const i = line.findIndex(w => w.n === name);
     if (i <= 0) break;
+    if (watch) { let m = null; try { m = watch(); } catch { /* ignore */ } if (m && m !== watched) { watched = m; say(m); } }
     const head = line[0], key = `${head.n}:${i}`;
     if (told !== key) {
       say(`xyz: waiting for my turn (${i} ahead): ${head.who ?? 'someone'}'s ${head.label ?? 'check'} started ${ago(head.at)}. One full check runs at a time; the test buffer makes the next one quick.`);

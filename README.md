@@ -222,6 +222,13 @@ refuses (it would take it back out of X) and says which lane to land first.
 
 Promote checks and whole-suite `xyz test` runs take turns: one full check per project at a time, in the order
 they asked. A waiting one says whose check it is waiting for, and the test buffer makes the next check quick.
+If live moves on while a promote waits or checks, it says so: when the new live already contains everything
+the promote would ship, it reports `Already live: vN` (exit 0) and changes nothing; when the check fails and
+live moved to different work, the error says live moved on to vN and does not include this change. A failed
+check names the failing test files, the failing test names and the first assertion message, not just counts.
+When a promote makes a receipt's work live, `(not promoted)` lines in `Z/NOTES.md` that name it become
+`(live as vN)`, and `xyz arrive` tags in-progress lines whose receipts are all live (with a summary line
+when every receipt noted there is live).
 
 A green whole-suite `xyz test` also leaves a confirmation: the content hash of the exact tree it passed on
 (recorded only when the tree held still from start to finish), with the run's setup salt. When `xyz promote`
@@ -307,7 +314,11 @@ by Y, every lane and promote's check copy. Next time, a file whose fingerprints 
 from the buffer and only the rest run. One real suite went from 44 minutes to under 19 the first time, and
 an unchanged rerun takes seconds. Only passes are kept, a pass older than a day runs again anyway, and a
 file that fails beside others runs again alone before it counts as failed. The latest whole run lands in
-`Z/tests/last.json`, which `xyz arrive` and `xyz lanes` show to every agent. Using it as the promote check
+`Z/tests/last.json`, which `xyz arrive` and `xyz lanes` show to every agent. A whole run also keeps
+`Z/tests/running.json` while it goes, so `xyz arrive`, `xyz status` and `xyz lanes` say
+`Running: 120/728 files · 8 min in · who, tree`, and a dead pid reads as nothing. The terminal gets a
+progress line every tenth of the files or every 15 seconds (whichever comes first), and a promote check
+streams its output live on a terminal. Using it as the promote check
 (`"check": "xyz test --bail"`) means promote reruns only what changed.
 
 ```json

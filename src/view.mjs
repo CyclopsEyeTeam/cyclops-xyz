@@ -6,6 +6,7 @@ import { listReceipts, when } from './receipts.mjs';
 import { changesNow, loadSnapshot } from './save.mjs';
 import { allHomes, openProject } from './project.mjs';
 import { laneLines, laneOverlapLines } from './lane.mjs';
+import { suiteLines } from './suite.mjs';
 
 const ago = at => { const s = (Date.now() - at) / 1000; return s < 90 ? 'just now' : s < 5400 ? `${Math.round(s / 60)} min ago` : s < 129600 ? `${Math.round(s / 3600)} h ago` : `${Math.round(s / 86400)} days ago`; };
 const lastLine = f => { try { const ls = readFileSync(f, 'utf8').trim().split('\n'); return JSON.parse(ls.at(-1)); } catch { return null; } };
@@ -15,6 +16,32 @@ export function liveInfo(p) {
   const h = lastLine(join(p.x, 'history.jsonl'));
   let label = null; try { const seen = [...new Set(readFileSync(join(p.x, 'history.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l)).filter(x => x.kind === 'promote').map(x => x.version))]; if (current) label = `v${seen.indexOf(current) + 1}`; } catch {}
   return { current, label, since: h?.at ?? null, receipt: h?.receipt ?? null, servicesFromX: !!p.config.servicesFromX, services: p.config.services };
+}
+
+/** The files of the current live version, with its label: { version, label, files } or null when nothing is live. */
+export function liveFiles(p) {
+  const lv = liveInfo(p);
+  if (!lv.current) return null;
+  try { return { version: lv.current, label: lv.label ?? lv.current, files: loadSnapshot(p.z, lv.current).files }; } catch { return null; }
+}
+
+/** Whether a receipt's own work is in a live snapshot: its changed/added files are there as it left them and its removed ones are gone. */
+export function receiptLive(p, r, lf = liveFiles(p)) {
+  if (!r?.snapshot || !lf) return false;
+  let snap; try { snap = loadSnapshot(p.z, r.snapshot); } catch { return false; }
+  const touched = [...(r.changed ?? []), ...(r.added ?? []), ...(r.removed ?? [])];
+  if (!touched.length) {
+    if (lf.version === r.snapshot) return true;
+    const d = diff(snap.files, lf.files);
+    return !d.removed.length && !d.changed.length;
+  }
+  for (const rel of r.removed ?? []) if (lf.files[rel]) return false;
+  for (const rel of [...(r.changed ?? []), ...(r.added ?? [])]) {
+    const a = snap.files[rel], b = lf.files[rel];
+    if (!a || !b) return false;
+    if (a.link !== undefined || b.link !== undefined ? a.link !== b.link : a.hash !== b.hash) return false;
+  }
+  return true;
 }
 
 /** A promoted (or being-checked) copy of a saved state that cwd is inside, for this project: { dir, version } or null. */
@@ -39,7 +66,7 @@ export function projectInfo(p) {
   let about = '';
   try { about = readFileSync(join(p.z, 'NOTES.md'), 'utf8').split(/\n\s*\n/).map(s => s.trim()).find(s => s && !s.startsWith('#')) ?? ''; } catch {}
   let unsaved; try { const c = copy ? copyChanges(p, copy) : changesNow(p); unsaved = { added: c.added, removed: c.removed, changed: c.changed, unreadable: c.unreadable }; } catch (e) { unsaved = { error: e.message }; }
-  return { name: p.name, ...(copy ? { copy: { dir: copy.dir, version: copy.version, note: 'unsaved = differences from the saved state this copy was built from' } } : {}), about, places: { X: p.x, Y: p.y, Z: p.z, notes: join(p.z, 'NOTES.md') }, live: liveInfo(p), unsaved, receipts: listReceipts(p.z, 5), lastTry: lastLine(join(p.z, 'tries.jsonl')), settings: p.config };
+  return { name: p.name, ...(copy ? { copy: { dir: copy.dir, version: copy.version, note: 'unsaved = differences from the saved state this copy was built from' } } : {}), about, places: { X: p.x, Y: p.y, Z: p.z, notes: join(p.z, 'NOTES.md') }, live: liveInfo(p), unsaved, suite: (() => { try { return suiteLines(p); } catch { return []; } })(), receipts: listReceipts(p.z, 5), lastTry: lastLine(join(p.z, 'tries.jsonl')), settings: p.config };
 }
 
 export function projectView(p) {
@@ -59,6 +86,7 @@ export function projectView(p) {
     for (const f of all.slice(0, 10)) L.push(`   ${f}`);
     if (all.length > 10) L.push(`   … and ${all.length - 10} more (all of them, with who edited each: xyz changed)`);
   }
+  for (const sl of i.suite ?? []) L.push(sl);
   try { const ls = [...laneLines(p), ...laneOverlapLines(p)]; if (ls.length) { L.push('', 'Open lanes:'); for (const l of ls) L.push(`  ${l}`); } } catch {}
   L.push('', 'Latest receipts:');
   for (const r of i.receipts) L.push(`  ${r.id}  ${ago(r.at).padEnd(12)} ${r.who.padEnd(10)} ${r.title}`);

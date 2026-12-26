@@ -3,6 +3,7 @@
 // Any field may be missing, and a missing or broken file just means "nothing to show".
 import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { gone } from './lock.mjs';
 
 const num = n => typeof n === 'number' ? n.toLocaleString('en-GB') : null;
 
@@ -39,6 +40,18 @@ export function suiteLine(r, label = 'Suite') {
 export function suiteLines(p) {
   const last = read(p, 'last.json'), check = read(p, 'last-check.json');
   const out = [];
+  // a whole-suite run that is still going (the test runner's Z/tests/running.json): show it only while its process lives
+  const run = read(p, 'running.json');
+  if (run && typeof run.pid === 'number' && !gone(run)) {
+    const total = run.total ?? run.files;
+    if (typeof total === 'number' && total > 0) {
+      const started = typeof run.started === 'number' ? run.started : Date.parse(run.started);
+      const secs = Number.isFinite(started) ? Math.max(0, Math.round((Date.now() - started) / 1000)) : null;
+      const elapsed = secs == null ? '' : secs < 120 ? ` · ${secs}s in` : ` · ${Math.round(secs / 60)} min in`;
+      const by = [run.who, run.tree].filter(Boolean).join(', ');
+      out.push(`Running: ${run.done ?? 0}/${total} files${elapsed}${by ? ` · ${by}` : ''}`);
+    }
+  }
   if (last) out.push(suiteLine(last, 'Tests'));
   if (check && !(last && last.at === check.at && last.tree === check.tree)) out.push(suiteLine(check, 'Promote check'));
   const boat = read(p, 'last-remote.json');

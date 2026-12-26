@@ -48,6 +48,7 @@ const HELP = `xyz — keep your work as X (live), Y (source) and Z (memory)
                            A green whole-suite xyz test on exactly the content being promoted stands in for the check
                            when the check is that suite (a plain "xyz test ..." command, or tests.confirmsCheck: true in xyz.json).
                            One check runs at a time per project; the others wait their turn and say who they wait for.
+                           If live already moved on to include this work while waiting or checking, it says Already live instead of failing.
   xyz rollback             go back to the previous live version
   xyz prune [project]      remove old live versions in X/versions/, keeping latest + 2 behind (--all, --keep=3, --dry-run)
   xyz changed              every unsaved file in Y and who last edited it
@@ -85,6 +86,11 @@ function didYouMean(word) {
 }
 
 async function main() {
+  // The real home and XDG folders, remembered before any isolated check/test env redirects them: a promote check or a
+  // test file runs with its own XDG homes, and the boat CLI (signed in at ~/.config/ascii/boat) must still find them.
+  for (const k of ['HOME', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME']) {
+    if (process.env[`XYZ_ORIG_${k}`] === undefined) process.env[`XYZ_ORIG_${k}`] = process.env[k] ?? '';
+  }
   process.env.XYZ_LOCK_WHO ||= flags.who || process.env.XYZ_WHO || '';
   process.env.XYZ_LOCK_CMD = argv.join(' ').slice(0, 120);
   if (flags.wait) {

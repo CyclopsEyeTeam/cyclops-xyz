@@ -65,25 +65,40 @@ export const localOnlyOf = (p) => [p.config.tests?.remote?.localOnly ?? []].flat
 const sshCmd = (t) => process.env.XYZ_REMOTE_SHELL ? [process.env.XYZ_REMOTE_SHELL]
   : t.kind === 'boat' ? ['boat', 'ssh'] : ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=20'];
 
+// The boat CLI reads its sign-in from ~/.config/ascii/boat (through HOME/XDG_CONFIG_HOME); ssh reads ~/.ssh through HOME.
+// A promote check or a test runs with isolated XDG homes (bin/xyz.mjs remembers the real ones as XYZ_ORIG_*), so the
+// remote tools get those real folders back — otherwise a signed-in boat looks like a 401.
+function remoteEnv() {
+  if (process.env.XYZ_REMOTE_SHELL) return process.env;
+  const env = { ...process.env };
+  for (const k of ['HOME', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME']) {
+    const orig = process.env[`XYZ_ORIG_${k}`];
+    if (orig === undefined) continue;
+    if (orig === '') delete env[k]; else env[k] = orig;
+  }
+  return env;
+}
+const remoteSpawnEnv = (cmd) => (cmd === 'boat' || cmd === 'ssh' || cmd === 'rsync') ? remoteEnv() : process.env;
+
 // A Boat: wake it when stopped and keep it on long enough for a suite (resume and extend only; never create or resize).
 function ready(t, say) {
   if (process.env.XYZ_REMOTE_SHELL || t.kind !== 'boat') return true;
-  const info = spawnSync('boat', ['info', t.id, '--json'], { encoding: 'utf8', timeout: 60_000 });
+  const info = spawnSync('boat', ['info', t.id, '--json'], { encoding: 'utf8', timeout: 60_000, env: remoteEnv() });
   if (info.error) { say(`xyz: the boat command isn't available (${info.error.code}); install it from boat.dev or use an SSH host`); return false; }
   let sb = null; try { sb = JSON.parse(info.stdout).sandbox; } catch { /* unreadable */ }
   if (!sb) { say(`xyz: could not read ${t.label}: ${(info.stderr || info.stdout || '').trim().slice(0, 200)}`); return false; }
   if (sb.state === 'stopped' || sb.state === 'archived') {
     say(`xyz: ${t.label} is stopped; resuming it for this run`);
-    const r = spawnSync('boat', ['resume', t.id], { stdio: ['ignore', 'ignore', 'inherit'], timeout: 600_000 });
+    const r = spawnSync('boat', ['resume', t.id], { stdio: ['ignore', 'ignore', 'inherit'], timeout: 600_000, env: remoteEnv() });
     if (r.status !== 0) { say(`xyz: could not resume ${t.label}`); return false; }
   }
   const left = Date.parse(sb.archiveAfter ?? '') - Date.now();
-  if (Number.isFinite(left) && left < 90 * 60_000) spawnSync('boat', ['extend', t.id, '--hours', '2'], { stdio: 'ignore', timeout: 60_000 });
+  if (Number.isFinite(left) && left < 90 * 60_000) spawnSync('boat', ['extend', t.id, '--hours', '2'], { stdio: 'ignore', timeout: 60_000, env: remoteEnv() });
   return true;
 }
 
 function rsync(t, args, say) {
-  const r = spawnSync('rsync', ['-e', sshCmd(t).map(q).join(' '), ...args], { encoding: 'utf8', timeout: 1800_000 });
+  const r = spawnSync('rsync', ['-e', sshCmd(t).map(q).join(' '), ...args], { encoding: 'utf8', timeout: 1800_000, env: remoteSpawnEnv('rsync') });
   if (r.error) { say(`xyz: rsync isn't available here (${r.error.code}); install rsync`); return false; }
   if (r.status !== 0) say(`xyz: sending to ${t.label} failed: ${(r.stderr || '').trim().split('\n').slice(-3).join(' | ')}`);
   return r.status === 0;
@@ -130,6 +145,7 @@ export async function runRemote(s, { p, target: t, who, whole, localOnly = [], p
         input: fs.readFileSync(localArchive),
         encoding: 'utf8',
         timeout: 600_000,
+        env: remoteSpawnEnv(scmd),
       });
       if (put.error || put.status !== 0) {
         say(`xyz: sending .xyz bundle to ${t.label} failed: ${(put.stderr || put.error?.message || '').trim().slice(0, 200)}`);
@@ -169,7 +185,7 @@ export async function runRemote(s, { p, target: t, who, whole, localOnly = [], p
   say(`xyz: running on ${t.label}${whole ? ' (its own queue: one full suite per project there at a time)' : ''}`);
 
   const [cmd, ...pre] = sshCmd(t);
-  const child = spawn(cmd, [...pre, t.id, script], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const child = spawn(cmd, [...pre, t.id, script], { stdio: ['ignore', 'pipe', 'inherit'], env: remoteSpawnEnv(cmd) });
   const log = s.log ? fs.openSync(s.log, 'a') : null;
   let started = false, code = null, status = null, buf = '';
   const line = (l) => {

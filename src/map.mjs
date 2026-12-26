@@ -5,8 +5,9 @@ import { existsSync, readFileSync, readdirSync, statSync, openSync, readSync, cl
 import { join, basename } from 'node:path';
 import { writeAtomic } from './atomic.mjs';
 import { latestSnapshot } from './save.mjs';
-import { listReceipts } from './receipts.mjs';
+import { listReceipts, getReceipt } from './receipts.mjs';
 import { aboutFrom } from './project.mjs';
+import { liveFiles, receiptLive } from './view.mjs';
 
 export const HAND = '## Kept by hand';
 const HAND_STARTER = `${HAND}\n\n(Anything the next agent should know that the facts above can't show: why it's built this way,\ntraps, the one command that matters. Everything below this heading is kept when the map refreshes.)\n`;
@@ -178,12 +179,59 @@ export function mapStale(p) {
   try { return statSync(mapFile(p)).mtimeMs < statSync(join(p.z, 'head')).mtimeMs; } catch { return true; }
 }
 
+const RECEIPT_ID = /\br-\d{4,}\b/g;
+/** The receipts a notes line names, and whether every one of them is already in the live snapshot lf. */
+function lineLive(p, line, lf) {
+  const ids = [...new Set(line.match(RECEIPT_ID) ?? [])];
+  if (!ids.length || !lf) return null;
+  let live = true;
+  for (const id of ids) { let r = null; try { r = getReceipt(p.z, id); } catch { /* unknown id */ } if (!r || !receiptLive(p, r, lf)) live = false; }
+  return { ids, live };
+}
+
+/** In-progress notes with live work tagged: "(not promoted)" becomes "(live as vN)", lines whose receipts are all live get
+ *  "[live as vN]", and a section whose receipts are all live says so at the top (the notes may just be stale). */
+function freshen(s, p) {
+  let lf = null; try { lf = liveFiles(p); } catch { /* no live version */ }
+  if (!lf) return s;
+  let named = 0, liveLines = 0;
+  const lines = s.split('\n').map(line => {
+    const st = lineLive(p, line, lf);
+    if (!st) return line;
+    named++;
+    if (!st.live) return line;
+    liveLines++;
+    let out = line.replace(/\(not promoted\)/gi, `(live as ${lf.label})`);
+    if (!/\blive\b/i.test(out)) out = `${out.replace(/\s+$/, '')} [live as ${lf.label}]`;
+    return out;
+  });
+  if (named && liveLines === named) lines.unshift(`(every receipt noted here is live in ${lf.label} — the notes below may be stale)`);
+  return lines.join('\n');
+}
+
+/** NOTES.md: "(not promoted)" entries whose receipts are all in the live snapshot lf become "(live as vN)". */
+export function markNotesLive(p, lf) {
+  const f = join(p.z, 'NOTES.md');
+  let text; try { text = readFileSync(f, 'utf8'); } catch { return false; }
+  if (!/\(not promoted\)/i.test(text)) return false;
+  let changed = false;
+  const out = text.split('\n').map(line => {
+    if (!/\(not promoted\)/i.test(line) || !lineLive(p, line, lf)?.live) return line;
+    changed = true;
+    return line.replace(/\(not promoted\)/gi, `(live as ${lf.label})`);
+  });
+  if (!changed) return false;
+  writeAtomic(f, out.join('\n'));
+  return true;
+}
+
 /** One section of NOTES.md by heading word (e.g. "In progress"), trimmed. */
 function notesSection(p, word, max) {
   let t = ''; try { t = readFileSync(join(p.z, 'NOTES.md'), 'utf8'); } catch { return ''; }
   const m = t.match(new RegExp(`^##+\\s*${word}[^\\n]*\\n([\\s\\S]*?)(?=^##\\s|(?![\\s\\S]))`, 'mi'));
   if (!m) return '';
-  const s = m[1].replace(/^\((What someone is working on|How to start it|What this is)[^\n]*\)\s*$/gm, '').trim();
+  let s = m[1].replace(/^\((What someone is working on|How to start it|What this is)[^\n]*\)\s*$/gm, '').trim();
+  if (/^in\s*progress$/i.test(word)) s = freshen(s, p);
   return s.length > max ? s.slice(0, max).replace(/\n[^\n]*$/, '') + '\n…(more in Z/NOTES.md)' : s;
 }
 

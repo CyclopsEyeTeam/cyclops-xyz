@@ -13,6 +13,7 @@ import { writeAtomic } from './atomic.mjs';
 import { nextId, writeReceipt } from './receipts.mjs';
 import { takeTurn, queueNow } from './queue.mjs';
 import { remoteWhenBusy } from './remote.mjs';
+import { markNotesLive } from './map.mjs';
 import { packArchive, sealArchive, readArchive, FLAGS } from './xyz-archive.mjs';
 import { LOADER_URL, LOADER_IMPORT } from './xyz-loader.mjs';
 import { RAM } from './try.mjs';
@@ -80,6 +81,61 @@ function suitePass(p, files, activeCheck) {
   return { standsIn, note: `${best.st.who || 'someone'}, ${ago}, ${best.st.tests ?? '?'} tests${best.st.where ? `, ${best.st.where}` : ''}` };
 }
 
+// What went wrong in a failed check, for the person reading the error: the failing suite files, the failing test
+// names, and the first assertion's own message. Falls back to the last lines of output when nothing stands out.
+function checkFailure(text) {
+  const clean = String(text ?? '').replace(/\x1b\[[0-9;]*m/g, '').split('\n');
+  const out = [];
+  const fails = clean.filter(l => /^FAIL \S+ \(/.test(l));
+  for (const l of fails.slice(0, 5)) out.push(l);
+  if (fails.length > 5) out.push(`  … ${fails.length - 5} more failing files`);
+  const names = [];
+  for (const l of clean) {
+    let m = l.match(/^not ok \d+ - (.+?)(?: #.*)?$/);
+    if (m) { names.push(m[1]); continue; }
+    m = l.match(/^\s+✖ (.+?)(?: \([\d.]+m?s\))?$/);
+    if (m) names.push(m[1]);
+  }
+  const uniq = [...new Set(names)];
+  if (uniq.length) out.push(`failing: ${uniq.slice(0, 6).join(' · ')}${uniq.length > 6 ? ` · … ${uniq.length - 6} more` : ''}`);
+  const at = clean.findIndex(l => /^\s*error: \|-/.test(l));
+  if (at >= 0) {
+    const indent = clean[at].match(/^\s*/)[0].length;
+    const block = [];
+    for (let i = at + 1; i < clean.length && block.length < 8; i++) {
+      const l = clean[i];
+      if (/^\s*(code|stack|name|expected|actual|operator|failureType|location|duration_ms|type):/.test(l)) break;
+      if (l.trim() && l.match(/^\s*/)[0].length <= indent) break;
+      block.push(l.replace(new RegExp(`^\\s{${indent + 2}}`), '').trimEnd());
+    }
+    const shown = block.filter((l, i, a) => l.trim() || (i > 0 && i < a.length - 1)).slice(0, 6);
+    if (shown.length) out.push(...shown.map(l => `  ${l}`));
+  } else {
+    const inline = clean.map(l => l.match(/^\s*error: (?!\|-)(.+)$/)).find(Boolean);
+    if (inline) out.push(`  ${inline[1].trim()}`);
+  }
+  if (!out.length) out.push(...clean.slice(-15));
+  return out.join('\n');
+}
+
+// Run the project's check. On a terminal its output streams as it happens (so the suite's own progress lines show
+// while it runs); otherwise it is captured. Either way returns { status, stdout, stderr }. XYZ_CHECK_STREAM=1 streams
+// even without a terminal (tests). A check that streams is copied through tee so a failure still has its text.
+function spawnCheck(cmd, { cwd, env }) {
+  const capture = () => { const c = spawnSync('sh', ['-c', cmd], { cwd, env, encoding: 'utf8', maxBuffer: 64 << 20 }); return { status: c.status ?? 1, stdout: c.stdout ?? '', stderr: c.stderr ?? '' }; };
+  if (!process.stdout.isTTY && process.env.XYZ_CHECK_STREAM !== '1') return capture();
+  let tee;
+  try { const ram = RAM(); mkdirSync(ram, { recursive: true }); tee = join(ram, `xyz-check-${process.pid}-${Date.now()}.log`); } catch { return capture(); }
+  // bash's pipefail + PIPESTATUS keep the check's own exit code while tee keeps a copy for the failure message
+  const c = spawnSync('bash', ['-c', 'set -o pipefail; eval "$XYZ_CHECK_CMD" 2>&1 | tee "$XYZ_CHECK_TEE"; exit ${PIPESTATUS[0]}'], {
+    cwd, env: { ...env, XYZ_CHECK_CMD: cmd, XYZ_CHECK_TEE: tee }, stdio: ['ignore', 'inherit', 'inherit'],
+  });
+  let text = ''; try { text = readFileSync(tee, 'utf8'); } catch {}
+  try { rmSync(tee, { force: true }); } catch {}
+  if (c.error) return text ? { status: 1, stdout: text, stderr: '' } : capture();
+  return { status: c.status ?? 1, stdout: text, stderr: '' };
+}
+
 /** saved: promote what is already kept (no sweep of Y, so other agents' unsaved work never ships),
  *  and run the check on that exact copy instead of on Y. from: a receipt id whose snapshot to promote.
  *  skipCheck: skip p.config.check (recorded honestly in the receipt). Also skipped automatically when
@@ -89,9 +145,10 @@ function suitePass(p, files, activeCheck) {
  *  can take a long time — so other agents can keep saving and landing meanwhile. */
 export function promote(p, { who = 'agent', saved = false, from = null, lane = null, force = false, skipCheck = false, checkCmd = null, recheck = false } = {}) {
   const exact = saved || from || lane;
-  let laneInfo = null, baseLabel = null, liveFiles = null;
+  let laneInfo = null, baseLabel = null, liveFiles = null, liveAtStart = null;
   const snap = withLock(p.z, () => {
     const cur = current(p);
+    liveAtStart = cur;
     liveFiles = cur ? loadSnapshot(p.z, cur).files : null;
     if (lane) {
       // X = what is live now + only this lane's changes, as its own snapshot (Y's head is left alone)
@@ -136,8 +193,27 @@ export function promote(p, { who = 'agent', saved = false, from = null, lane = n
   const checkNote = skipCheck ? '; check skipped (--no-check)' : checkCmd ? `; check: ${checkCmd}` : autoSkip ? `; check skipped (only ${changedVsLive.length} skipCheckOnly file${changedVsLive.length === 1 ? '' : 's'} changed)` : confirmed ? `; check skipped: the full suite already passed on exactly this tree (${confirmed.note})` : '';
   const changedEnv = changedVsLive.length ? { XYZ_PROMOTE_CHANGED: changedVsLive.join('\n') } : {};
   const version = snap.id, dir = join(p.x, 'versions', version);
-  const fail = (c, where) => new Error(`check failed${where} ("${activeCheck}", exit ${c.status}); nothing went live.\n${String(c.stdout + c.stderr).trim().split('\n').slice(-15).join('\n')}`);
   const what = lane ? `promote ${lane.id}` : from ? `promote ${from}` : 'promote';
+  // Live can move while a check waits or runs (another agent's promote, same work or different). If the new live
+  // snapshot already has everything this promote would ship, say so instead of calling the check a failure.
+  const coversSnap = (now) => {
+    if (!now) return null;
+    try { const d = diff(snap.files, loadSnapshot(p.z, now).files); return d.removed.length || d.changed.length ? null : { extra: d.added.length }; } catch { return null; }
+  };
+  const movedAhead = () => { const now = current(p); return !now || now === liveAtStart ? null : { now, cov: coversSnap(now), n: versionNumber(p, now) }; };
+  const alreadyResult = (m) => ({ id: null, kind: 'promote', who, at: Date.now(), title: `Already live in v${m.n}`, why: `X moved to v${m.n} while this promote was waiting or checking, and v${m.n} already has everything this promote would ship${m.cov.extra ? ` (plus ${m.cov.extra} newer file${m.cov.extra === 1 ? '' : 's'})` : ''}; nothing was changed.`, snapshot: null, before: liveAtStart, added: [], removed: [], changed: [], version: m.now, label: `v${m.n}`, alreadyLive: true, restartFailed: false });
+  const watchLive = () => { const m = movedAhead(); if (!m) return null; return m.cov ? `xyz: note — live already moved to v${m.n} while this check waits; it has everything this promote would ship, so the check will be skipped` : `xyz: note — live moved to v${m.n} while this check waits; it does not include this change`; };
+  const beginCheck = () => {
+    const m = movedAhead();
+    if (m?.cov) return { already: alreadyResult(m) };
+    if (m) console.error(`xyz: note — live moved to v${m.n} while this check waited; it does not include this change.`);
+    return null;
+  };
+  const fail = (c, where) => {
+    const m = movedAhead();
+    const note = m ? `\nNote: while the check ran, live moved on to v${m.n}; it does not include this change.` : '';
+    return new Error(`check failed${where} ("${activeCheck}", exit ${c.status}); nothing went live.${note}\n${checkFailure(String((c.stdout ?? '') + (c.stderr ?? '')))}`);
+  };
   let bundleSealed = null;
   let tmp = null;
 
@@ -162,7 +238,7 @@ export function promote(p, { who = 'agent', saved = false, from = null, lane = n
       }
       packArchive(p, { outPath: candPath, includeX: false, includeZ: true, zOnlyBuffer: true, yRoot, flags: FLAGS.UNSEALED });
       if (runCheck) {
-        const turn = checkTurn(p, what, who), done = turn.done;
+        const turn = checkTurn(p, what, who, watchLive), done = turn.done;
         const env = {
           ...process.env,
           XYZ_HOME: p.home,
@@ -176,8 +252,17 @@ export function promote(p, { who = 'agent', saved = false, from = null, lane = n
           ...changedEnv,
           ...turn.env,
         };
-        let c; try { c = spawnSync('sh', ['-c', activeCheck], { cwd: yRoot, env, encoding: 'utf8', maxBuffer: 64 << 20 }); } finally { done(); }
-        if (c.status !== 0) { rmSync(candPath, { force: true }); throw fail(c, ' on candidate .xyz bundle'); }
+        let c, pre;
+        try {
+          pre = beginCheck();
+          if (!pre?.already) c = spawnCheck(activeCheck, { cwd: yRoot, env });
+        } finally { done(); }
+        if (pre?.already) return pre.already;
+        if (c.status !== 0) {
+          const m = movedAhead();
+          if (m?.cov) return alreadyResult(m);
+          throw fail(c, ' on candidate .xyz bundle');
+        }
       }
       const zUpdates = {};
       const bf = join(p.z, 'test-buffer', 'buffer.json');
@@ -192,9 +277,18 @@ export function promote(p, { who = 'agent', saved = false, from = null, lane = n
     }
   } else if (!p.config.bundle) {
     if (runCheck && !exact) {
-      const { done, env } = checkTurn(p, what, who);
-      let c; try { c = spawnSync('sh', ['-c', activeCheck], { cwd: p.y, env: { ...process.env, XYZ_HOME: p.home, XYZ_VERSION: version, XYZ_Y: p.y, ...changedEnv, ...env }, encoding: 'utf8', maxBuffer: 64 << 20 }); } finally { done(); }
-      if (c.status !== 0) throw fail(c, '');
+      const { done, env } = checkTurn(p, what, who, watchLive);
+      let c, pre;
+      try {
+        pre = beginCheck();
+        if (!pre?.already) c = spawnCheck(activeCheck, { cwd: p.y, env: { ...process.env, XYZ_HOME: p.home, XYZ_VERSION: version, XYZ_Y: p.y, ...changedEnv, ...env } });
+      } finally { done(); }
+      if (pre?.already) return pre.already;
+      if (c.status !== 0) {
+        const m = movedAhead();
+        if (m?.cov) return alreadyResult(m);
+        throw fail(c, '');
+      }
     }
     // build the version outside the lock (snapshots and blobs never change); its own tmp folder per process
     if (!existsSync(dir)) {
@@ -209,22 +303,39 @@ export function promote(p, { who = 'agent', saved = false, from = null, lane = n
       writeAtomic(join(tmp, '.xyz'), p.home + '\n'); // scripts find the project (and Z) as they would in Y
       if (runCheck && exact) {
         // inside the copy, `xyz status` answers for the copy: is it still exactly the saved state?
-        const turn = checkTurn(p, what, who), done = turn.done;
+        const turn = checkTurn(p, what, who, watchLive), done = turn.done;
         const env = { ...process.env, XYZ_HOME: p.home, XYZ_CHECK_COPY: '1', XYZ_VERSION: version, XYZ_Y: p.y, ...changedEnv, ...turn.env }; // the check runs in this promote's turn
-        let c; try { c = spawnSync('sh', ['-c', activeCheck], { cwd: tmp, env, encoding: 'utf8', maxBuffer: 64 << 20 }); } finally { done(); }
-        if (c.status !== 0) { rmSync(tmp, { recursive: true, force: true }); throw fail(c, lane ? ` on ${lane.id}'s copy` : ' on the saved copy'); }
+        let c, pre;
+        try {
+          pre = beginCheck();
+          if (!pre?.already) c = spawnCheck(activeCheck, { cwd: tmp, env });
+        } finally { done(); }
+        if (pre?.already) { rmSync(tmp, { recursive: true, force: true }); return pre.already; }
+        if (c.status !== 0) {
+          const m = movedAhead();
+          rmSync(tmp, { recursive: true, force: true });
+          if (m?.cov) return alreadyResult(m);
+          throw fail(c, lane ? ` on ${lane.id}'s copy` : ' on the saved copy');
+        }
       }
     }
   }
   return withLock(p.z, () => {
-    if (tmp) { if (existsSync(dir)) rmSync(tmp, { recursive: true, force: true }); else renameSync(tmp, dir); }
     const before = current(p);
+    // live moved while the check ran and the new live already has the work: nothing to do
+    if (before && before !== liveAtStart) {
+      const mv = { now: before, cov: coversSnap(before), n: versionNumber(p, before) };
+      if (mv.cov) { if (tmp) rmSync(tmp, { recursive: true, force: true }); return alreadyResult(mv); }
+    }
+    if (tmp) { if (existsSync(dir)) rmSync(tmp, { recursive: true, force: true }); else renameSync(tmp, dir); }
     const n = versionNumber(p, version), was = before ? ` (was v${versionNumber(p, before)})` : '';
     switchTo(p, version);
     const rs = restart(p);
+    const moved = before && before !== liveAtStart ? `; live moved to v${versionNumber(p, before)} during the check (this promote replaces it)` : '';
     const what = laneInfo ? `lane ${laneInfo.lane.id} (${laneInfo.lane.who}, "${laneInfo.lane.why}": ${laneInfo.touched.length} file${laneInfo.touched.length === 1 ? '' : 's'}) on top of ${baseLabel}` : from ? `${from}'s state` : exact ? 'what was kept' : 'Y';
-    const r = receipt(p, who, 'promote', laneInfo ? `Made v${n} live from ${laneInfo.lane.id}` : `Made v${n} live`, `Promoted ${what} to X as v${n}${was}; ${rs.text}${checkNote}${laneInfo ? `. Y doesn't have it until ${laneInfo.lane.id} lands` : ''}`, version, before);
+    const r = receipt(p, who, 'promote', laneInfo ? `Made v${n} live from ${laneInfo.lane.id}` : `Made v${n} live`, `Promoted ${what} to X as v${n}${was}; ${rs.text}${checkNote}${moved}${laneInfo ? `. Y doesn't have it until ${laneInfo.lane.id} lands` : ''}`, version, before);
     if (laneInfo) LANE.markLaneLive(p, laneInfo.lane.id, { version, receipt: r.id, at: r.at });
+    try { markNotesLive(p, { version, label: `v${n}`, files: snap.files }); } catch { /* the notes stay as they were written */ }
     appendFileSync(join(p.x, 'history.jsonl'), JSON.stringify({ at: r.at, kind: 'promote', version, before, receipt: r.id }) + '\n');
     return { ...r, label: `v${n}`, restartFailed: !rs.ok };
   });
@@ -233,13 +344,13 @@ export function promote(p, { who = 'agent', saved = false, from = null, lane = n
 // The check's turn: here, in this project's queue — or, when the queue is busy and xyz.json says
 // "tests": { "remote": { "host" or "boat": …, "whenBusy": true } }, on that server instead of waiting (the check's own
 // `xyz test` goes there; if the server can't be reached it takes its turn here after all).
-function checkTurn(p, what, who) {
+function checkTurn(p, what, who, watch = null) {
   const t = remoteWhenBusy(p);
   if (t && !process.env.XYZ_IN_TURN && queueNow(p).length) {
     console.error(`xyz: the check queue is busy; ${what}'s check goes to ${t.label} instead of waiting`);
     return { done: () => {}, env: { XYZ_TEST_REMOTE: t.id, XYZ_TEST_REMOTE_FALLBACK: '1' } };
   }
-  return { done: takeTurn(p, { label: what, who }), env: { XYZ_IN_TURN: p.home } };
+  return { done: takeTurn(p, { label: what, who, watch }), env: { XYZ_IN_TURN: p.home } };
 }
 
 /** Go back to what was live before the current version was promoted. */
@@ -312,7 +423,9 @@ export function pruneVersions(p, { keep = 3, dryRun = false } = {}) {
 export function promoteCli({ p, who, out, rest = [], flags = {}, lane = null }) {
   const arg = rest[0] ?? null;
   if (!lane && arg && /^L\d+$/i.test(arg)) lane = LANE.getLane(p, arg.toUpperCase());
-  const r = promote(p, { who, saved: !!flags.saved, from: lane ? null : arg, lane, force: !!flags.yes, skipCheck: !!(flags['no-check'] || flags['skip-check']), checkCmd: typeof flags.check === 'string' ? flags.check : null, recheck: !!flags.recheck }); out(r, `Live now: ${r.label}\n  ${r.why}\n  Go back with: xyz rollback`); if (r.restartFailed) { console.error('xyz: the restart failed; see the receipt above'); process.exitCode = 1; } }
+  const r = promote(p, { who, saved: !!flags.saved, from: lane ? null : arg, lane, force: !!flags.yes, skipCheck: !!(flags['no-check'] || flags['skip-check']), checkCmd: typeof flags.check === 'string' ? flags.check : null, recheck: !!flags.recheck });
+  if (r.alreadyLive) { out(r, `Already live: ${r.label}\n  ${r.why}`); return; }
+  out(r, `Live now: ${r.label}\n  ${r.why}\n  Go back with: xyz rollback`); if (r.restartFailed) { console.error('xyz: the restart failed; see the receipt above'); process.exitCode = 1; } }
 export function rollbackCli({ p, who, out }) { const r = rollback(p, { who }); out(r, `Live now: ${r.label}\n  ${r.why}`); if (r.restartFailed) { console.error('xyz: the restart failed; see the receipt above'); process.exitCode = 1; } }
 export function pruneCli({ projects, flags, out }) {
   const keep = flags.keep === true || flags.keep == null ? 3 : Math.max(1, Number(flags.keep) || 3);

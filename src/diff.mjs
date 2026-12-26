@@ -39,6 +39,19 @@ function fileDiff(z, rel, a, b, labelA, labelB) {
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
+// A plain-text header that names both endpoints in the exact direction used by --json from/to.
+// Without it, "--- /dev/null" and "index e69de29.." on an added file look like a missing stored blob
+// instead of the empty *before* side of the receipt being introduced.
+function directionHeader(fromLabel, toLabel) {
+  let title;
+  if (toLabel === 'Y') title = `disk vs ${fromLabel}`;
+  else if (/^before (r-\d+)$/i.test(fromLabel) && fromLabel.slice(7) === toLabel) title = `${toLabel} introduced`;
+  else if (fromLabel === 'empty' && /^r-\d+$/i.test(toLabel)) title = `${toLabel} introduced`;
+  else if (fromLabel.endsWith(' base') && fromLabel.slice(0, -5) === toLabel) title = `${toLabel} vs ${fromLabel}`;
+  else title = `${toLabel} vs ${fromLabel}`;
+  return `# ${title} (${fromLabel} -> ${toLabel}):\n# '-' = ${fromLabel}, '+' = ${toLabel}`;
+}
+
 export function diffCli({ p, rest, flags, out, fail, inLane = null }) {
   let arg = rest[0] ?? null, filterArg = rest[1] ?? null;
   let fromLabel = '', toLabel = '', beforeFiles = {}, afterFiles = {};
@@ -91,8 +104,9 @@ export function diffCli({ p, rest, flags, out, fail, inLane = null }) {
     rel, kind,
     diff: fileDiff(p.z, rel, beforeFiles[rel] ?? null, afterFiles[rel] ?? null, fromLabel, toLabel),
   }));
-  const text = files.length
+  const body = files.length
     ? files.map(f => f.diff.trimEnd()).filter(Boolean).join('\n\n')
     : `No differences between ${fromLabel} and ${toLabel}${filterArg ? ` (matching ${filterArg})` : ''}.`;
+  const text = `${directionHeader(fromLabel, toLabel)}\n${body}`;
   return out({ from: fromLabel, to: toLabel, files }, text);
 }
