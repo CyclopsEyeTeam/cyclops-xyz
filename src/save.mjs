@@ -7,8 +7,33 @@ import { scan, diff, nameable, skipOf } from './scan.mjs';
 import { withLock } from './lock.mjs';
 import { nextId, writeReceipt } from './receipts.mjs';
 import { learn } from './map.mjs';
+import { getBlob, fingerprint } from './store.mjs';
 
 const TOUCHES = 'touches.jsonl';
+
+/** The window a *default* auto-save holds a new 0-byte file back for: a file created a moment ago may still
+ *  be being written, so sealing it as empty would be a success signal outrunning its content. An explicit
+ *  settle (config watch.settleSeconds or --settle) keeps its wider meaning: every hot edit waits. */
+export const EMPTY_SETTLE_MS = 2000;
+export const EMPTY_HASH = fingerprint(Buffer.alloc(0));
+
+/** Read back every added/changed file's blob before a snapshot claims it. Z/store keeps contents gzipped, so
+ *  getBlob gunzips and re-checks the sha256 fingerprint: this verifies the bytes, not just that a path exists.
+ *  Symlinks have no blob (their target string is their content) and are reported apart. */
+export function verifyContent(z, files, rels) {
+  const contentBytes = {}, empty = [], unverified = [], links = [];
+  for (const rel of [...new Set(rels)].sort()) {
+    const f = files[rel];
+    if (!f) { unverified.push({ file: rel, error: 'not in the snapshot' }); continue; }
+    if (f.link !== undefined) { links.push(rel); continue; }
+    try {
+      const buf = getBlob(z, f.hash);
+      contentBytes[rel] = buf.length;
+      if (buf.length === 0) empty.push(rel);
+    } catch (e) { unverified.push({ file: rel, error: e.message }); }
+  }
+  return { verified: unverified.length === 0, contentBytes, empty, unverified, links };
+}
 /** Most recent receipt timestamp that included each file in `rels` (0 if never saved). */
 function lastSavedAt(z, rels) {
   const need = new Set(rels), saved = new Map();
@@ -154,7 +179,7 @@ function claimPending(p) {
  *  mineOnly: strict signed-only mode — keep only files explicitly signed by `who`, leaving both foreign and unsigned files unsaved.
  *  settleMs: for auto saves, skip files (and their signer's whole group) modified within the last `settleMs` ms so active edits aren't sliced in half.
  *  report: optional object populated with `{ foreign: [{ file, by }], unsigned, unsignedFiles }` under the Z lock. */
-export function save(p, { why = '', who = 'agent', kind = 'save', title = null, force = false, note = null, extra = {}, only = null, authorOnly = false, mineOnly = false, settleMs = 0, report = null } = {}) {
+export function save(p, { why = '', who = 'agent', kind = 'save', title = null, force = false, note = null, extra = {}, only = null, authorOnly = false, mineOnly = false, settleMs = 0, settleDefaulted = false, report = null } = {}) {
   return withLock(p.z, () => {
     let pendingLast = null;
     const pending = kind === 'auto' ? claimPending(p) : null;
@@ -184,6 +209,7 @@ export function save(p, { why = '', who = 'agent', kind = 'save', title = null, 
         pending.done();
       }
     }
+    let heldEmptyFiles = []; // new 0-byte files this auto-save held back for their bytes
     let c = changesNow(p);
     const namedIn = only?.length ? nameIn(p, c.files, only) : [];
     if (namedIn.length) c = changesNow(p);
@@ -191,9 +217,26 @@ export function save(p, { why = '', who = 'agent', kind = 'save', title = null, 
     if (kind === 'auto' && !only && !force) {
       const now = Date.now();
       const isHot = rel => {
-        if (!(settleMs > 0)) return false;
+        // A defaulted window guards only new empty files; an explicit settle keeps its wider meaning
+        // (every hot edit waits), so a deliberate --settle=60s still holds a whole author's group back.
+        if (!(settleMs > 0) || settleDefaulted) return false;
         const f = c.files[rel];
         return Boolean(f && !f.link && typeof f.mtimeMs === 'number' && (now - f.mtimeMs) < settleMs);
+      };
+      // A file created a moment ago and still 0 bytes may be mid-write: sealing it as a clean auto-save
+      // would let the receipt claim content that is not there yet. Hold it back and say so.
+      const addedNow = new Set(c.added);
+      const isEmptyNew = rel => {
+        if (!(settleMs > 0)) return false;
+        const f = c.files[rel];
+        return Boolean(f && !f.link && addedNow.has(rel) && f.hash === EMPTY_HASH
+          && typeof f.mtimeMs === 'number' && (now - f.mtimeMs) < settleMs);
+      };
+      const heldEmpty = new Set();
+      const hold = rels => {
+        for (const rel of rels) if (isEmptyNew(rel)) heldEmpty.add(rel);
+        heldEmptyFiles = [...heldEmpty].sort();
+        if (report && heldEmpty.size) report.deferredEmpty = heldEmptyFiles;
       };
       // one receipt per agent, by who last edited each file, so one agent's work can be undone alone
       const writers = lastWriters(p.z, c.last?.at ?? 0, dirty, c.files), groups = new Map();
@@ -203,18 +246,30 @@ export function save(p, { why = '', who = 'agent', kind = 'save', title = null, 
         const keptAuthors = [];
         for (const [w, rels] of groups) {
           if (rels.some(isHot)) continue; // keep an active author's group atomic until edits settle
-          const r = save(p, { kind: 'auto', who: w, only: rels, title: `Saved by itself: ${w}'s ${rels.length} file${rels.length === 1 ? '' : 's'}` });
+          hold(rels);
+          const keep = rels.filter(rel => !heldEmpty.has(rel));
+          if (!keep.length) continue; // a brand-new empty file waits for its bytes
+          const r = save(p, { kind: 'auto', who: w, only: keep, title: `Saved by itself: ${w}'s ${keep.length} file${keep.length === 1 ? '' : 's'}` });
           if (r) { last = r; keptAuthors.push(w); }
         }
         const rest = dirty.filter(r => !writers.has(r));
         if (!rest.length || rest.some(isHot)) return last;
+        hold(rest);
+        const restKeep = rest.filter(rel => !heldEmpty.has(rel));
+        if (!restKeep.length) return last;
         // Saying which work was signed keeps this receipt honest: its unsigned files are here for safety, not because
         // the watcher wrote them, and the next agent can see whose receipts to look for instead.
         const apart = [...groups.keys()];
-        const restNote = `Signed work kept apart: ${apart.join(', ')}. ${rest.length} file${rest.length === 1 ? '' : 's'} carried no edit-hook signature, so they are kept with ${who} — sign edits per agent (xyz touch --hook --who <name>) to keep each agent's work undoable alone.`;
-        return save(p, { kind: 'auto', who, only: rest, note: restNote }) ?? last;
+        const restNote = `Signed work kept apart: ${apart.join(', ')}. ${restKeep.length} file${restKeep.length === 1 ? '' : 's'} carried no edit-hook signature, so they are kept with ${who} — sign edits per agent (xyz touch --hook --who <name>) to keep each agent's work undoable alone.`;
+        return save(p, { kind: 'auto', who, only: restKeep, note: restNote }) ?? last;
       }
       if (settleMs > 0 && dirty.some(isHot)) return pendingLast;
+      hold(dirty);
+      if (heldEmpty.size) {
+        const keep = dirty.filter(rel => !heldEmpty.has(rel));
+        if (!keep.length) return pendingLast;
+        only = keep;
+      }
     }
     if (!only && !force && (authorOnly || mineOnly || report)) {
       const writers = lastWriters(p.z, c.last?.at ?? 0, dirty, c.files);
@@ -247,11 +302,20 @@ export function save(p, { why = '', who = 'agent', kind = 'save', title = null, 
     }
     const n = d.added.length + d.removed.length + d.changed.length;
     if (!n && !force) return pendingLast;
+    // Read the kept bytes back before the snapshot claims them: a receipt is a promise about content,
+    // not just about paths. A blob that cannot be read back stops the save loudly instead of sealing.
+    const v = verifyContent(p.z, files, [...d.added, ...d.changed]);
+    if (!v.verified) throw new Error(`cannot verify what would be kept — ${v.unverified.map(u => `${u.file}: ${u.error}`).join('; ')}. Nothing was saved; Y is untouched.`);
+    if (report && v.empty.length) report.empty = v.empty;
     const at = Date.now();
     const snapshot = writeSnapshot(p.z, files, at);
     return writeReceipt(p.z, {
       id: nextId(p.z), kind, who, at, title: title ?? titleFor(kind, why, n), why: why || null,
       snapshot, before: c.last?.id ?? null, added: d.added, removed: d.removed, changed: d.changed,
+      content_verified: v.verified, contentBytes: v.contentBytes,
+      ...(v.empty.length ? { empty: true, emptyFiles: v.empty } : {}),
+      ...(v.links.length ? { links: v.links } : {}),
+      ...(heldEmptyFiles.length ? { deferredEmpty: heldEmptyFiles } : {}),
       unreadable: c.unreadable.length ? c.unreadable : undefined, note: note ?? undefined, ...extra,
       ...(namedIn.length ? { named: namedIn } : {}),
     });

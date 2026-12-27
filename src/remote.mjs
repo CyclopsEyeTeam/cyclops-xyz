@@ -174,7 +174,7 @@ export async function runRemote(s, { p, target: t, who, whole, localOnly = [], p
     `mkdir -p "$R/scratch"; printf '%s\\n' "$H" > "$IN/.xyz"; cd "$IN" || exit 0`,
     ...(whole ? [] : [`rm -f "$H/Z/tests/last-partial.json"`]),
     `echo ${MARK}start`,
-    `env -u XYZ_TEST_REMOTE -u XYZ_TEST_REMOTE_FALLBACK -u XYZ_VERSION -u XYZ_IN_TURN -u XYZ_CHECK_COPY -u XYZ_HOME -u XYZ_Y -u XYZ_TEST_SCOPED -u XYZ_TEST_LOAD -u XYZ_TEST_QUIET_WAIT_S PATH="$R/bin:$PATH" XYZ_ROOT="$R/projects" XYZ_TEST_SCRATCH="$R/scratch" XYZ_WHO=${q(who || 'agent')} "$N" "$R/xyz/bin/xyz.mjs" ${args.map(q).join(' ')}`,
+    `env -u XYZ_TEST_REMOTE -u XYZ_TEST_REMOTE_FALLBACK -u XYZ_VERSION -u XYZ_PROMOTE_CHANGED -u XYZ_PROMOTE_FULL -u XYZ_IN_TURN -u XYZ_CHECK_COPY -u XYZ_HOME -u XYZ_Y -u XYZ_TEST_SCOPED -u XYZ_TEST_LOAD -u XYZ_TEST_QUIET_WAIT_S PATH="$R/bin:$PATH" XYZ_ROOT="$R/projects" XYZ_TEST_SCRATCH="$R/scratch" XYZ_WHO=${q(who || 'agent')} "$N" "$R/xyz/bin/xyz.mjs" ${args.map(q).join(' ')}`,
     `rc=$?`,
     whole
       ? `[ -f "$H/Z/tests/last.json" ] && printf '${MARK}status %s\\n' "$(tr -d '\\n' < "$H/Z/tests/last.json")"`

@@ -3,12 +3,22 @@
 // 44 min serial → 18.7 min at 6 jobs, an unchanged rerun in 0.3 s) and moved into XYZ so every project has it.
 //
 //   xyz test [--full] [--jobs N] [--bail] [--log FILE] [--max-age-hours H] [file ...]
+//   xyz test --changed   only the files the changed files in Y can affect (by recorded footprint; unbuffered files run too)
+//
+// Inside a promote's own check (XYZ_VERSION is set by promote, XYZ_PROMOTE_CHANGED lists the files changed vs live), a
+// plain `xyz test` runs only the test files those changed files can affect, not the whole suite: the changed test files
+// themselves, files whose recorded footprint touches a changed file, and files never buffered. A changed file matching
+// "core" (or a "salt" file) means the whole suite runs anyway; `xyz promote --full-check` sends XYZ_PROMOTE_FULL=1 to
+// force that. A scoped check is a partial run (it records last-partial.json, never last.json), so it cannot stand in
+// for the whole suite's pass.
 //
 // The project says how in its xyz.json (all optional):
 //   "tests": {
 //     "files": "tests/*.test.mjs",              one pattern or a list (* is one folder level, ** any depth)
 //     "run": ["node", "--test", "{file}"],      how one file runs (a list, or a string for sh -c); {file} is relative
 //     "salt": ["scripts/test.sh"],              files the recorder cannot see that every test depends on (a wrapper)
+//     "core": ["scripts/test.sh", "src/schema/**"],  changing one of these files affects every test, so a promote check
+//                                               runs the whole suite instead of only the tests the change can reach
 //     "saltEnv": ["MY_FLAG"],                   environment variables every test depends on (TZ, LANG, LC_ALL always)
 //     "unsetEnv": ["MY_HOME"],                  variables taken away before a file runs
 //     "env": { "MY_SCRATCH": "{scratch}" },     variables given to every file ({scratch}, {work}, {tree} filled in)
@@ -196,6 +206,28 @@ function treeNow(p, root) {
   return treeHash(scan(root, p.z, { skip: [...(p.config.skip ?? []), '.xyz-lane', '.xyz-version'], prev: latestSnapshot(p.z)?.files ?? {} }).files);
 }
 
+// Test files a set of changed files can affect: the changed test files themselves, every file whose recorded footprint
+// loads/reads/checks/lists a changed file, and files with no buffered pass yet. A changed core file (tests.core
+// patterns, or tests.salt) or full: true keeps the whole suite. Used by `xyz test --changed` and by a promote check.
+export function affectedTestFiles(p, changed, { full = false, all = null, root = p.y } = {}) {
+  const c = p.config.tests ?? {};
+  const testFiles = all ?? findFiles(root, c.files ?? 'tests/*.test.mjs');
+  const changedSet = new Set([...changed ?? []].map(String));
+  if (!changedSet.size) return { all: testFiles, files: testFiles, core: [], reason: 'nothing changed' };
+  const corePats = [c.core ?? [], c.salt ?? []].flat().filter(Boolean);
+  const core = [...changedSet].filter(f => corePats.some(pat => globRe(pat).test(f)));
+  if (full) return { all: testFiles, files: testFiles, core, reason: 'full' };
+  if (core.length) return { all: testFiles, files: testFiles, core, reason: 'core' };
+  const buffer = loadBuffer(path.join(p.z, 'test-buffer'));
+  const files = testFiles.filter((f) => {
+    if (changedSet.has(f)) return true;
+    const entry = buffer.entries[f];
+    if (!entry) return true; // never recorded yet: run it
+    return entry.deps.some(([key]) => changedSet.has(key.slice(1)));
+  });
+  return { all: testFiles, files, core: [], reason: null };
+}
+
 // --- the buffer ---------------------------------------------------------------------------------------------------------
 const bufferFile = (dir) => path.join(dir, 'buffer.json');
 export function loadBuffer(dir) {
@@ -259,7 +291,7 @@ function runFile(s, file, work, index) {
   const output = path.join(state, 'output.log');
   const vars = { scratch: s.scratch, work, tree: s.root, file };
   const env = { ...process.env };
-  for (const k of [...(s.c.unsetEnv ?? []), 'NO_COLOR', 'NODE_TEST_CONTEXT']) delete env[k]; // NODE_TEST_CONTEXT: a nested node --test would talk to an outer runner
+  for (const k of [...(s.c.unsetEnv ?? []), 'NO_COLOR', 'NODE_TEST_CONTEXT', 'XYZ_PROMOTE_CHANGED', 'XYZ_PROMOTE_FULL']) delete env[k]; // NODE_TEST_CONTEXT: a nested node --test would talk to an outer runner; XYZ_PROMOTE_*: a nested xyz must not inherit a promote's scope
   const ignore = [work, ...(s.c.ignore ?? []).map(p => fill(p, vars))];
   const nolist = [os.tmpdir(), process.env.TMPDIR, ...(s.c.nolist ?? []).map(p => fill(p, vars))].filter(Boolean);
   Object.assign(env, Object.fromEntries(Object.entries(s.c.env ?? {}).map(([k, v]) => [k, fill(v, vars)])), {
@@ -435,15 +467,21 @@ export async function testCli({ p, rest, flags, who, fail }) {
     const tmp = settings(p, root, flags, []);
     const changed = changedPaths(p, root);
     if (!changed.size) { console.log('# xyz test --changed: no changed files; nothing to run.'); return; }
-    const buf = loadBuffer(tmp.buffer);
-    filesArg = tmp.all.filter((f) => {
-      if (changed.has(f)) return true;
-      const entry = buf.entries[f];
-      if (!entry) return true; // never recorded yet: run it
-      return entry.deps.some(([key]) => changed.has(key.slice(1)));
-    });
+    filesArg = affectedTestFiles(p, changed, { all: tmp.all, root }).files;
     if (!filesArg.length) { console.log(`# xyz test --changed: 0 test files affected by ${changed.size} changed file${changed.size === 1 ? '' : 's'}.`); return; }
     console.log(`# xyz test --changed: ${filesArg.length} test file${filesArg.length === 1 ? '' : 's'} affected by ${changed.size} changed file${changed.size === 1 ? '' : 's'}`);
+  }
+  // A promote's own check only runs the test files the files changed vs live can affect (XYZ_PROMOTE_CHANGED), unless
+  // XYZ_PROMOTE_FULL=1 (--full-check) or a core file changed. --full ignores the scope and runs the whole suite.
+  const promoteChanged = String(process.env.XYZ_PROMOTE_CHANGED ?? '').split('\n').map(s => s.trim()).filter(Boolean);
+  if (!rest.length && !flags.full && process.env.XYZ_VERSION && process.env.XYZ_PROMOTE_FULL !== '1' && promoteChanged.length) {
+    const tmp = settings(p, root, flags, []);
+    const aff = affectedTestFiles(p, promoteChanged, { all: tmp.all, root });
+    console.log(aff.reason === 'core'
+      ? `# xyz test: promote check — core changed (${aff.core.join(', ')}): running the whole suite`
+      : `# xyz test: promote check — ${aff.files.length} of ${aff.all.length} test files affected by ${promoteChanged.length} changed file${promoteChanged.length === 1 ? '' : 's'} (${promoteChanged.slice(0, 4).join(', ')}${promoteChanged.length > 4 ? ', …' : ''})`);
+    if (!aff.files.length) { console.log('# xyz test: promote check — nothing affected; passing without running tests.'); return; }
+    filesArg = aff.files;
   }
   const s = settings(p, root, flags, filesArg);
   if (!s.files.length) fail(`no test files match ${JSON.stringify(s.c.files ?? 'tests/*.test.mjs')} in ${root}. Say where they are in xyz.json: "tests": { "files": "..." }`);

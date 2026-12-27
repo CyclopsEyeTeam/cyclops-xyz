@@ -23,6 +23,10 @@ export function markdown(r) {
     `when: ${when(r.at)} · who: ${r.who} · kind: ${r.kind} · id: ${r.id}\n` +
     (r.why ? `why: ${r.why}\n` : '') +
     list('changed', r.changed) + list('added', r.added) + list('removed', r.removed) +
+    (r.content_verified === undefined ? '' : `content: ${r.content_verified ? 'verified (blobs read back)' : 'NOT verified'}${r.contentBytes ? ` · ${Object.values(r.contentBytes).reduce((a, b) => a + b, 0)} bytes in ${Object.keys(r.contentBytes).length} file(s)` : ''}\n`) +
+    list('0-byte kept', r.emptyFiles) +
+    list('0-byte held back', r.deferredEmpty) +
+    list('could not verify', (r.unverified ?? []).map(u => `${u.file} (${u.error})`)) +
     list('could not read', r.unreadable) +
     (r.tests ? `tests: ${r.tests}\n` : '') +
     (r.note ? `\n${r.note}\n` : '') +

@@ -45,10 +45,16 @@ const HELP = `xyz — keep your work as X (live), Y (source) and Z (memory)
                            (xyz promote L7 L9: only those lanes' work on top of live, open or landed
                             · xyz promote r-0042: that receipt's state · --saved: only what's kept, checked on that copy
                             · --yes: all of Y as it is, no asking · xyz promote inside a lane: that lane's work
+                            · --dry-run: print the plan (lanes, files, check scope) and change nothing — --json gives JSON
                             · --check="<cmd>": run a targeted check · --no-check: skip the full check
+                            · --full-check: run the whole suite, not only the tests affected by what changed
                             · --recheck: run the check even when a green xyz test already passed on exactly this tree)
+                           In a script (or --json): --saved without a lane means only what is kept, same as --yes --saved;
+                           --json with lanes waiting and nothing chosen prints the plan instead of failing.
                            A green whole-suite xyz test on exactly the content being promoted stands in for the check
                            when the check is that suite (a plain "xyz test ..." command, or tests.confirmsCheck: true in xyz.json).
+                           When the check runs xyz test, it is scoped to the test files the change can affect (by recorded
+                           footprint), unless a tests.core or tests.salt file changed or --full-check is given.
                            One check runs at a time per project; the others wait their turn and say who they wait for.
                            If live already moved on to include this work while waiting or checking, it says Already live instead of failing.
   xyz rollback             go back to the previous live version
@@ -67,7 +73,7 @@ for (let i = 0; i < argv.length; i++) {
   if (a.startsWith('--') && a.length > 2) { const [k, v] = a.slice(2).split(/=(.*)/s); if (v !== undefined) flags[k] = v; else if (VALUE_FLAGS.has(k)) flags[k] = argv[++i]; else flags[k] = true; }
   else pos.push(a);
 }
-const KNOWN = new Set(['to', 'with-live', 'saved', 'wait', 'keep', 'learned', 'hook', 'json', 'yes', 'who', 'at', 'all', 'dry-run', 'include-online', 'skip-changed', 'help', 'full', 'bail', 'jobs', 'log', 'max-age-hours', 'no-wait', 'remote', 'local', 'single', 'no-check', 'skip-check', 'recheck', 'live', 'only', 'mine', 'settle', 'check', 'changed', 'verify', 'no-verify', 'out', 'title', 'from', 'lane', 'for', 'ttl', 'body', 'reader', 'note', 'viewer', 'project', 'max', 'pin', 'mark-announced']);
+const KNOWN = new Set(['to', 'with-live', 'saved', 'wait', 'keep', 'learned', 'hook', 'json', 'yes', 'who', 'at', 'all', 'dry-run', 'include-online', 'skip-changed', 'help', 'full', 'bail', 'jobs', 'log', 'max-age-hours', 'no-wait', 'remote', 'local', 'single', 'no-check', 'skip-check', 'recheck', 'full-check', 'live', 'only', 'mine', 'settle', 'check', 'changed', 'verify', 'no-verify', 'out', 'title', 'from', 'lane', 'for', 'ttl', 'body', 'reader', 'note', 'viewer', 'project', 'max', 'pin', 'mark-announced']);
 const who = () => flags.who || process.env.XYZ_WHO || (process.stdin.isTTY ? 'owner' : 'agent');
 const out = (obj, text) => console.log(flags.json ? JSON.stringify(obj, null, 2) : text);
 const fail = msg => { console.error(`xyz: ${msg}`); process.exit(1); };
@@ -143,8 +149,13 @@ async function main() {
     case 'changed': {
       const p = here(named(rest)), { changesNow, lastWriters } = await import('../src/save.mjs');
       const c = changesNow(p), dirty = [...c.changed, ...c.added, ...c.removed], w = lastWriters(p.z, c.last?.at ?? 0, dirty, c.files);
-      const rows = [...c.changed.map(f => ['~', f]), ...c.added.map(f => ['+', f]), ...c.removed.map(f => ['-', f])].map(([k, f]) => ({ kind: k, file: f, by: w.get(f) ?? null }));
-      return out(rows, rows.length ? rows.map(r => `${r.kind} ${r.file}${r.by ? `   — ${r.by}` : '   — (not known)'}`).join('\n') + `\n${rows.length} unsaved file${rows.length === 1 ? '' : 's'}` : 'Nothing unsaved in Y.');
+      const compared = c.last?.id ?? null;
+      const rows = [...c.changed.map(f => ['~', f]), ...c.added.map(f => ['+', f]), ...c.removed.map(f => ['-', f])].map(([k, f]) => ({ kind: k, file: f, by: w.get(f) ?? null, compared_snapshot: compared }));
+      // The compared snapshot travels on every row so `--json` stays the array readers already parse.
+      // With no rows there is nothing to hang it on, so it goes beside them without changing that shape.
+      const json = rows.length ? rows : Object.assign([], { toJSON: () => ({ files: [], compared_snapshot: compared }) });
+      const against = compared ? ` (compared with ${compared})` : ' (no snapshot yet)';
+      return out(json, rows.length ? rows.map(r => `${r.kind} ${r.file}${r.by ? `   — ${r.by}` : '   — (not known)'}`).join('\n') + `\n${rows.length} unsaved file${rows.length === 1 ? '' : 's'}${against}` : `Nothing unsaved in Y.${against}`);
     }
     case 'touch': {
       // Sign edited files in Y so xyz save --who and xyz watch keep each agent's work apart.
@@ -260,7 +271,8 @@ async function main() {
         const left = [...(report.foreign ?? []).map(x => x.file), ...(mineOnly ? (report.unsignedFiles ?? []) : [])];
         return out({ kept: false, left }, `Nothing signed by ${author} to keep; ${left.length} unsaved file${left.length === 1 ? '' : 's'} left unsaved.` + splitNote() + learned);
       }
-      return out(r ? { ...r, ...namedJson() } : r, (r ? `Kept: ${r.id} — ${r.title}\n  ${r.changed.length} changed · ${r.added.length} added · ${r.removed.length} removed\n  Undo with: xyz undo ${r.id}${r.named?.length ? `\n  Named in, kept from now on ("named" in ${p.home}/xyz.json): ${r.named.join(' · ')}` : ''}` : 'Nothing changed since the last receipt; nothing to keep.') + splitNote() + namedNote() + learned);
+      const emptyNote = r?.emptyFiles?.length ? `\n⚠ 0-byte files kept: ${r.emptyFiles.join(' · ')}` : '';
+      return out(r ? { ...r, content_verified: r.content_verified === true, ...namedJson() } : r, (r ? `Kept: ${r.id} — ${r.title}\n  ${r.changed.length} changed · ${r.added.length} added · ${r.removed.length} removed${emptyNote}\n  Undo with: xyz undo ${r.id}${r.named?.length ? `\n  Named in, kept from now on ("named" in ${p.home}/xyz.json): ${r.named.join(' · ')}` : ''}` : 'Nothing changed since the last receipt; nothing to keep.') + splitNote() + namedNote() + learned);
     }
     case 'receipts': {
       const p = here(null), rs = listReceipts(p.z, Number(rest[0]) || 15);
@@ -295,7 +307,12 @@ async function main() {
       }
       const { watchOnce } = await import('../src/watch.mjs');
       const rs = watchOnce({ who: flags.who || 'xyz-watch', settleMs });
-      return out(rs, rs.map(r => `${r.project}: ${r.error ? `⚠ ${r.error}` : r.receipt ? `kept ${r.receipt.id} (${r.receipt.title})` : 'no change'}`).join('\n') || 'No projects yet.');
+      const lines = rs.map(r => `${r.project}: ${r.error ? `⚠ ${r.error}` : r.receipt ? `kept ${r.receipt.id} (${r.receipt.title})` : 'no change'}`);
+      for (const r of rs) {
+        if (r.deferredEmpty?.length) lines.push(`⚠ 0-byte file${r.deferredEmpty.length === 1 ? '' : 's'} still being written, held back in ${r.project}: ${r.deferredEmpty.join(' · ')} — not sealed as empty; the next visit keeps them once they have bytes.`);
+        if (r.empty?.length) lines.push(`⚠ 0-byte files kept: ${r.empty.join(' · ')}`);
+      }
+      return out(rs, lines.join('\n') || 'No projects yet.');
     }
     default: {
       // a project by name, in as many words as you like: xyz cyclops cli → CyclopsCLI

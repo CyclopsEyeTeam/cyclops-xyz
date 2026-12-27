@@ -4,8 +4,8 @@ import { join, basename, dirname } from 'node:path';
 import { spawnSync, execFileSync } from 'node:child_process';
 import { withLock } from './lock.mjs';
 import { save, latestSnapshot, loadSnapshot, writeSnapshot, changesNow, lastWriters, sameAuthor } from './save.mjs';
-import { diff, treeHash } from './scan.mjs';
-import { testSalt } from './test.mjs';
+import { diff, treeHash, scan } from './scan.mjs';
+import { testSalt, affectedTestFiles } from './test.mjs';
 import * as LANE from './lane.mjs';
 import { getReceipt } from './receipts.mjs';
 import { getBlob } from './store.mjs';
@@ -145,7 +145,7 @@ function spawnCheck(cmd, { cwd, env }) {
  *  xyz test already passed on exactly this content (recheck forces the check anyway).
  *  The project lock is held only to pick what to promote and to switch X — never during the check, which
  *  can take a long time — so other agents can keep saving and landing meanwhile. */
-export function promote(p, { who = 'agent', saved = false, from = null, lane = null, lanes = null, force = false, skipCheck = false, checkCmd = null, recheck = false } = {}) {
+export function promote(p, { who = 'agent', saved = false, from = null, lane = null, lanes = null, force = false, skipCheck = false, checkCmd = null, recheck = false, fullCheck = false } = {}) {
   const laneList = lanes?.length ? lanes : lane ? [lane] : null;
   const exact = saved || from || laneList;
   let laneInfos = null, baseLabel = null, liveFiles = null, liveAtStart = null;
@@ -194,8 +194,9 @@ export function promote(p, { who = 'agent', saved = false, from = null, lane = n
   if (suite && !suite.standsIn) console.error(`xyz: the full suite passed on exactly this tree (${suite.note}); the check still runs because it may do more than xyz test — set "tests": {"confirmsCheck": true} if it is that suite`);
   if (confirmed) console.error(`xyz: the full suite already passed on exactly this tree (${confirmed.note}); skipping the check — --recheck to run it anyway`);
   const runCheck = !!activeCheck && !skipCheck && !autoSkip && !confirmed;
-  const checkNote = skipCheck ? '; check skipped (--no-check)' : checkCmd ? `; check: ${checkCmd}` : autoSkip ? `; check skipped (only ${changedVsLive.length} skipCheckOnly file${changedVsLive.length === 1 ? '' : 's'} changed)` : confirmed ? `; check skipped: the full suite already passed on exactly this tree (${confirmed.note})` : '';
-  const changedEnv = changedVsLive.length ? { XYZ_PROMOTE_CHANGED: changedVsLive.join('\n') } : {};
+  const checkNote = (skipCheck ? '; check skipped (--no-check)' : checkCmd ? `; check: ${checkCmd}` : autoSkip ? `; check skipped (only ${changedVsLive.length} skipCheckOnly file${changedVsLive.length === 1 ? '' : 's'} changed)` : confirmed ? `; check skipped: the full suite already passed on exactly this tree (${confirmed.note})` : '') + (runCheck && fullCheck ? '; full check (--full-check)' : '');
+  // Always set (empty when unchanged) so a nested promote/check never inherits an outer promote's scope.
+  const changedEnv = { XYZ_PROMOTE_CHANGED: changedVsLive.join('\n'), XYZ_PROMOTE_FULL: fullCheck ? '1' : '' };
   const version = snap.id, dir = join(p.x, 'versions', version);
   const laneIds = laneInfos ? laneInfos.map(i => i.lane.id) : null;
   const what = laneIds ? `promote ${laneIds.join(', ')}` : from ? `promote ${from}` : 'promote';
@@ -476,7 +477,7 @@ export function pickLanes(input, cands) {
 async function askLanes(cands, liveLabel, { saved, json, fail }) {
   const lines = laneMenu(cands, liveLabel, { saved });
   if (json || !process.stdin.isTTY || !process.stdout.isTTY)
-    fail(`${lines.join('\n')}\nName the lanes to go live: xyz promote ${cands.slice(0, 3).map(c => c.lane.id).join(' ')}${cands.length > 3 ? ' …' : ''}   ·   all of Y as it is: xyz promote --yes   ·   nothing: skip this command`);
+    fail(`${lines.join('\n')}\nName the lanes to go live: xyz promote ${cands.slice(0, 3).map(c => c.lane.id).join(' ')}${cands.length > 3 ? ' …' : ''}   ·   all of Y as it is: xyz promote --yes   ·   only what is kept: xyz promote --saved (or --yes --saved)   ·   nothing: skip this command`);
   const { createInterface } = await import('node:readline/promises');
   console.log(lines.join('\n'));
   const rl = createInterface({ input: process.stdin, output: process.stdout });
@@ -493,8 +494,134 @@ async function askLanes(cands, liveLabel, { saved, json, fail }) {
   return pick;
 }
 
+/** What a promote would do, without doing any of it: the lanes waiting, the files that would ship, the check that
+ *  would run (and which tests it would reach), and any refusal promote would hit. Used by `xyz promote --dry-run`
+ *  and by `--json` when there are lanes to choose from, so scripts get a plan and exit 0. */
+export function promotePlan(p, { who = 'agent', from = null, lane = null, lanes = null, saved = false, yes = false, force = false, skipCheck = false, checkCmd = null, recheck = false, fullCheck = false } = {}) {
+  const laneList = lanes?.length ? lanes : lane ? [lane] : null;
+  const curId = current(p);
+  const liveLabel = curId ? `v${versionNumber(p, curId)}` : null;
+  const liveFiles = curId ? loadSnapshot(p.z, curId).files : null;
+  const candidates = LANE.promoteCandidates(p).map(c => ({ id: c.lane.id, who: c.lane.who, why: c.lane.why, status: c.lane.status, files: c.touched, unresolved: c.unresolved }));
+  const waiting = LANE.liveNotLanded(p).map(l => l.id);
+  const changes = changesNow(p);
+  const dirty = [...changes.added, ...changes.changed, ...changes.removed];
+  const writers = dirty.length ? lastWriters(p.z, changes.last?.at ?? 0, dirty, changes.files) : new Map();
+  const foreign = dirty.filter(rel => writers.has(rel) && !sameAuthor(writers.get(rel), who)).map(rel => `${writers.get(rel)}: ${rel}`);
+  const blockers = [];
+  const base = curId ? liveLabel : 'Y where the lane started';
+  let target = null;
+  if (laneList) {
+    try {
+      const { files: lf, lanes: infos } = LANE.lanesOnLive(p, laneList, liveFiles);
+      target = { kind: 'lanes', base, lanes: infos.map(i => ({ id: i.lane.id, who: i.lane.who, why: i.lane.why, status: i.lane.status, files: i.touched })), files: lf };
+    } catch (e) { blockers.push(e.message); }
+  } else if (from) {
+    const r = getReceipt(p.z, from);
+    if (!r.snapshot) throw new Error(`${r.id} has no saved state to promote`);
+    target = { kind: 'receipt', from, files: loadSnapshot(p.z, r.snapshot).files };
+  } else if (saved) {
+    const s = latestSnapshot(p.z);
+    if (s) target = { kind: 'saved', files: s.files };
+    else blockers.push('nothing saved yet to promote');
+  } else if (yes || !candidates.length) {
+    target = { kind: 'y', files: scan(p.y, p.z, { skip: p.config.skip ?? [], prev: liveFiles ?? {} }).files };
+  }
+  if (waiting.length && target?.kind !== 'lanes' && !force)
+    blockers.push(`${waiting.join(', ')} ${waiting.length === 1 ? 'is' : 'are'} live but not landed in Y yet; promoting Y would take that work back out (land ${waiting.length === 1 ? 'it' : 'them'} or add --yes)`);
+  if (target?.kind === 'y' && !force && foreign.length)
+    blockers.push(`other agents have unsaved work in Y (${foreign.slice(0, 6).join(' · ')}${foreign.length > 6 ? ` (+${foreign.length - 6} more)` : ''}); use --saved or --yes`);
+  const dLive = target && liveFiles ? diff(liveFiles, target.files) : null;
+  const changedVsLive = dLive ? [...dLive.added, ...dLive.changed, ...dLive.removed] : [];
+  const skipPats = [p.config.skipCheckOnly ?? []].flat().filter(Boolean);
+  const autoSkip = !skipCheck && !checkCmd && skipPats.length > 0 && changedVsLive.length > 0 && changedVsLive.every(rel => skipPats.some(pat => matchGlob(rel, pat)));
+  const activeCheck = checkCmd || p.config.check || null;
+  const suite = target && !skipCheck && !checkCmd && !recheck && activeCheck ? suitePass(p, target.files, activeCheck) : null;
+  const confirmed = suite?.standsIn ? suite : null;
+  const runCheck = !!activeCheck && !skipCheck && !autoSkip && !confirmed;
+  const c = p.config.tests ?? {};
+  let scope = null;
+  const runsXyzTest = (cmd) => !!cmd && (/^[ \t]*xyz test\b/.test(cmd) || /(?:^|[\s"'/])xyz(?:\.mjs)?["']?\s+test\b/.test(cmd));
+  if (runCheck && target && (c.confirmsCheck === true || runsXyzTest(activeCheck))) {
+    const testPats = [c.files ?? 'tests/*.test.mjs'].flat();
+    const testFiles = Object.keys(target.files).filter(rel => testPats.some(pat => matchGlob(rel, pat))).sort();
+    if (!changedVsLive.length) scope = { mode: 'full', core: [], tests: testFiles.length, total: testFiles.length, reason: 'nothing live yet' };
+    else {
+      const aff = affectedTestFiles(p, changedVsLive, { full: fullCheck, all: testFiles, root: p.y });
+      scope = { mode: aff.reason === 'core' || fullCheck ? 'full' : 'affected', core: aff.core, tests: aff.files.length, total: testFiles.length, reason: fullCheck ? 'full-check' : aff.reason };
+    }
+  }
+  return {
+    dryRun: true,
+    project: p.name,
+    live: { version: curId, label: liveLabel },
+    candidates,
+    wouldAsk: !laneList && !from && !saved && !yes && candidates.length > 0,
+    target: target ? {
+      kind: target.kind,
+      lanes: target.lanes ?? null,
+      from: target.from ?? null,
+      base: target.kind === 'lanes' ? base : null,
+      changed: changedVsLive,
+      changed_count: changedVsLive.length,
+    } : null,
+    unsaved: { files: dirty, foreign },
+    liveNotLanded: waiting,
+    blockers,
+    check: {
+      command: activeCheck,
+      run: target ? runCheck : null,
+      skipped: skipCheck ? '--no-check' : autoSkip ? `skipCheckOnly (${changedVsLive.length} file${changedVsLive.length === 1 ? '' : 's'})` : confirmed ? `the full suite already passed on exactly this tree (${confirmed.note})` : null,
+      fullCheck: !!fullCheck,
+      scope,
+    },
+  };
+}
+
+/** The lines `xyz promote --dry-run` prints for a promotePlan. */
+export function planText(pl) {
+  const lines = [`Promote plan — ${pl.project} (dry run: nothing was changed)`];
+  lines.push(pl.live.label ? `  Live now: ${pl.live.label}` : '  Live now: nothing promoted yet');
+  if (pl.candidates.length) {
+    lines.push('  Lanes waiting to go live:');
+    const menu = laneMenu(pl.candidates.map(c => ({ lane: { id: c.id, who: c.who, why: c.why, status: c.status }, touched: c.files, unresolved: c.unresolved ?? [] })), pl.live.label);
+    lines.push(...menu.slice(1, 1 + pl.candidates.length));
+  }
+  if (pl.target) {
+    const t = pl.target;
+    let what;
+    if (t.kind === 'lanes') what = `${t.lanes.length === 1 ? `lane ${t.lanes[0].id} (${t.lanes[0].who}, "${clip(t.lanes[0].why, 46)}": ${t.lanes[0].files.length} file${t.lanes[0].files.length === 1 ? '' : 's'})` : `lanes ${t.lanes.map(l => l.id).join(', ')}`} on top of ${t.base ?? 'live'}`;
+    else if (t.kind === 'receipt') what = `${t.from}'s state`;
+    else if (t.kind === 'saved') what = 'only what is kept (--saved)';
+    else what = 'all of Y as it is';
+    const list = t.changed.slice(0, 6).join(', ') + (t.changed.length > 6 ? ', …' : '');
+    const files = t.changed.length ? `${t.changed_count} file${t.changed_count === 1 ? '' : 's'} changed vs live (${list})` : 'no changes vs live';
+    lines.push(`  Would ship: ${what} — ${files}`);
+    if (t.kind === 'saved' && pl.unsaved.files.length) lines.push(`  Left out (unsaved in Y): ${pl.unsaved.files.slice(0, 6).join(', ')}${pl.unsaved.files.length > 6 ? ', …' : ''}`);
+    if (t.kind === 'y' && pl.unsaved.files.length) lines.push(`  Includes unsaved work in Y: ${pl.unsaved.files.slice(0, 6).join(', ')}${pl.unsaved.files.length > 6 ? ', …' : ''}`);
+  } else if (pl.wouldAsk) {
+    lines.push('  Nothing was chosen: a promote from Y would ask which lanes to take.');
+  }
+  const ck = pl.check;
+  if (!ck.command) lines.push('  Check: none');
+  else if (ck.run === null) lines.push(`  Check: ${ck.command} (depends on what is chosen)`);
+  else if (ck.run === false) lines.push(`  Check: ${ck.command} — would be skipped${ck.skipped ? ` (${ck.skipped})` : ''}`);
+  else {
+    let line = `  Check: ${ck.command}`;
+    if (ck.scope) {
+      const n = ck.scope.total === 1 ? '1 test file' : `${ck.scope.total} test files`;
+      line += ck.scope.mode === 'full'
+        ? ` — whole suite, ${n}${ck.fullCheck ? ' (--full-check)' : ck.scope.core?.length ? ` (core changed: ${ck.scope.core.join(', ')})` : ck.scope.reason === 'nothing live yet' ? ' (nothing live yet)' : ''}`
+        : ` — affected tests only: ${ck.scope.tests} of ${n}`;
+    }
+    lines.push(line);
+  }
+  for (const b of pl.blockers) lines.push(`  Would refuse: ${b}`);
+  if (pl.wouldAsk) lines.push(`  Choose: xyz promote ${pl.candidates.slice(0, 3).map(c => c.id).join(' ')}${pl.candidates.length > 3 ? ' …' : ''}   ·   all of Y: xyz promote --yes   ·   only what is kept: xyz promote --saved`);
+  return lines.join('\n');
+}
+
 export async function promoteCli({ p, who, out, rest = [], flags = {}, lane = null, fail }) {
-  const common = { who, saved: !!flags.saved, force: !!flags.yes, skipCheck: !!(flags['no-check'] || flags['skip-check']), checkCmd: typeof flags.check === 'string' ? flags.check : null, recheck: !!flags.recheck };
   const args = rest.flatMap(s => String(s).split(',')).map(s => s.trim()).filter(Boolean);
   let lanes = lane ? [lane] : null, from = null;
   if (!lane) {
@@ -505,17 +632,32 @@ export async function promoteCli({ p, who, out, rest = [], flags = {}, lane = nu
     else if (other.length > 1) throw new Error('one receipt at most: xyz promote r-0042 — or name lanes like xyz promote L5 L7');
     else if (other.length === 1) from = other[0];
   }
-  if (!lanes && !from) {
+  const scripted = !!flags.json || !process.stdin.isTTY || !process.stdout.isTTY;
+  const saved = !!flags.saved, yes = !!flags.yes;
+  const common = { who, saved, skipCheck: !!(flags['no-check'] || flags['skip-check']), checkCmd: typeof flags.check === 'string' ? flags.check : null, recheck: !!flags.recheck, fullCheck: !!flags['full-check'] };
+  const planOpts = { ...common, from, lanes, lane, yes, force: yes };
+  if (flags['dry-run']) {
+    // a scripted --saved with no lane is --yes --saved, so the plan shows it going through, not blocked by waiting lanes
+    const force = yes || (saved && !lanes && !from && scripted);
+    const plan = promotePlan(p, { ...planOpts, force });
+    return out(plan, planText(plan));
+  }
+  let force = yes;
+  if (!lanes && !from && !yes && !saved) {
     // lanes hold work that isn't live yet: ask which ones to take instead of sweeping every other agent's work in
     const cands = LANE.promoteCandidates(p);
-    if (cands.length && !flags.yes) {
+    if (cands.length) {
+      if (flags.json) { const plan = promotePlan(p, planOpts); return out(plan, planText(plan)); }
       const cur = current(p);
-      const pick = await askLanes(cands, cur ? `v${versionNumber(p, cur)}` : null, { saved: !!flags.saved, json: !!flags.json, fail });
+      const pick = await askLanes(cands, cur ? `v${versionNumber(p, cur)}` : null, { saved, json: !!flags.json, fail });
       if (pick.none) return out(null, 'Nothing promoted.');
+      if (pick.all) force = true;
       if (pick.lanes) lanes = pick.lanes.map(c => c.lane);
     }
   }
-  const r = promote(p, { ...common, from, lanes });
+  // in a script (no terminal) or with --json, --saved without a lane already says "only what is kept": same as --yes --saved
+  if (!lanes && !from && saved && scripted) force = true;
+  const r = promote(p, { ...common, force, from, lanes });
   if (r.alreadyLive) { out(r, `Already live: ${r.label}\n  ${r.why}`); return; }
   out(r, `Live now: ${r.label}\n  ${r.why}\n  Go back with: xyz rollback`); if (r.restartFailed) { console.error('xyz: the restart failed; see the receipt above'); process.exitCode = 1; } }
 export function rollbackCli({ p, who, out }) { const r = rollback(p, { who }); out(r, `Live now: ${r.label}\n  ${r.why}`); if (r.restartFailed) { console.error('xyz: the restart failed; see the receipt above'); process.exitCode = 1; } }

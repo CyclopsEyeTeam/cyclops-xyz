@@ -226,9 +226,14 @@ Because a plain `xyz promote` of Y would otherwise sweep every lane that landed 
 one version, it asks first whenever some lane's work isn't live yet. It lists the landed lanes waiting in Y and the
 open lanes with changes; on a terminal `xyz promote` shows the list and takes numbers or lane ids (`1 2`, `L7 L9`),
 `a` for all of Y, or `n` for nothing. In a script or an agent (no terminal) it exits 1 with the same list and the
-commands to run instead. `xyz promote --yes` (also with `--saved`) is the old promote-all-of-Y without asking,
-`xyz promote r-0042` ships that receipt's state as before, and lanes whose work is already live — alone, promoted
-together, or landed after being promoted — are not offered again. A lane promote leaves Y and its head alone.
+commands to run instead — unless you already said what to ship: `--saved` alone in a script (or with `--json`)
+means only what is kept, same as `--yes --saved`, and `--json` with lanes waiting and nothing chosen prints the
+plan as JSON and exits 0. `xyz promote --dry-run` always prints the plan — lanes waiting, what would ship and
+which files changed vs live, the check it would run and which tests that check would reach, and any refusal it
+would hit — changes nothing, and with `--json` gives the same plan as JSON for scripts. `xyz promote --yes` (also
+with `--saved`) is the old promote-all-of-Y without asking, `xyz promote r-0042` ships that receipt's state as
+before, and lanes whose work is already live — alone, promoted together, or landed after being promoted — are
+not offered again. A lane promote leaves Y and its head alone.
 
 Promote checks and whole-suite `xyz test` runs take turns: one full check per project at a time, in the order
 they asked. A waiting one says whose check it is waiting for, and the test buffer makes the next check quick.
@@ -248,6 +253,14 @@ second time — the receipt says so honestly. It stands in only when the check i
 xyz.json. Any other check still runs (with a hint that a matching pass exists). The confirmation ages out
 with the buffer's own `maxAgeHours` (default 24), a changed setup (salt) invalidates it, and `xyz promote
 --recheck` runs the check anyway. One changed file after the test, and the check runs as before.
+
+When the check runs `xyz test` (directly, or through a wrapper the project vouches for with
+`tests.confirmsCheck: true`), `xyz promote` scopes the check to the test files the files changed vs live can
+affect: the changed test files themselves, files whose recorded footprint loads or reads a changed file, and
+files never buffered. A changed file matching `tests.core` or a `tests.salt` file means the whole suite runs
+anyway, as does `xyz promote --full-check`. A scoped run says how many of how many test files it runs and is a
+partial run (`last-partial.json`, never `last.json`), so it can never stand in for the whole suite's pass. A
+project with no live version yet, or a check that is not the test suite, runs as before.
 
 Agents that edit Y directly can still be told apart: a Claude Code PostToolUse hook (`xyz touch --hook`,
 matcher `Edit|Write|MultiEdit|NotebookEdit`) signs each edited file, and the auto-saver then keeps one
@@ -337,13 +350,16 @@ streams its output live on a terminal. Using it as the promote check
   "run": ["node", "--test", "{file}"],
   "recorder": "node",
   "salt": ["scripts/test.sh"],
+  "core": ["scripts/test.sh", "src/schema/**"],
   "jobs": 6, "maxAgeHours": 24
 }
 ```
 
 Every key is optional. `recorder` is `node` (Node test processes, fast), `strace` (any language and every
 program, needs `strace`) or `none` (no buffer: just side by side and fresh state). `salt` lists files every
-test depends on that the recorder cannot see, such as a wrapper script. `xyz help test` lists the rest
+test depends on that the recorder cannot see, such as a wrapper script. `core` lists files whose change affects
+every test (a schema, a wrapper script), so a promote check runs the whole suite instead of only the tests the
+change can reach; `xyz promote --full-check` asks for the whole suite once. `xyz help test` lists the rest
 (`saltEnv`, `unsetEnv`, `env`, `ignore`, `scratch`, `memoryMax`). What it asks of your tests: one command runs
 one file, files don't depend on each other, and nothing leans on the clock or the network beyond the max age.
 

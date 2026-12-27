@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { tmp, tree, xyz } from './helpers.mjs';
@@ -38,13 +38,10 @@ test('xyz promote from Y asks which lanes to go live instead of sweeping everyon
   assert.match(r.out, /^\s+3\) L3\s+claude-c\s+"wip c".*open · not in Y yet — only this lane goes live/m);
   assert.match(r.out, /xyz promote L1 L2 L3/);
   assert.match(r.out, /all of Y as it is: xyz promote --yes/);
+  assert.match(r.out, /only what is kept: xyz promote --saved/);
   assert.doesNotMatch(live('src/a.js'), /from L1/, 'nothing went live');
-
-  // --saved sweeps landed lanes into one snapshot too, so it asks as well
-  const s = xyz(root, ['promote', '--saved'], { cwd: y });
-  assert.equal(s.code, 1, s.out);
-  assert.match(s.out, /Which lanes should go live\?/);
-  assert.match(s.out, /^\s+1\) L1 .*landed/m);
+  assert.deepEqual(xyz(root, ['promote', '--dry-run', '--json'], { cwd: y }).code, 0, 'dry-run plans instead of asking');
+  assert.doesNotMatch(live('src/a.js'), /from L1/, 'dry-run changed nothing');
 
   // naming one lane: live + only that lane's work, checked on its copy; Y and its head stay as they were
   const one = xyz(root, ['promote', 'L1', '--no-check'], { cwd: y });
@@ -190,6 +187,109 @@ test('pickLanes reads numbers, ids, all and nothing; candidate order is kept', (
   assert.match(menu, /1\) L1\s+a\s+"one".*landed · in Y, not live yet/);
   assert.match(menu, /2\) L2\s+b\s+"two".*open · not in Y yet/);
   assert.match(menu, /a\) all of Y/);
+});
+
+test('in a script, --saved without a lane promotes only what is kept (same as --yes --saved), no picker', () => {
+  const { root, y, home, live } = project();
+  const a = lane(root, y, 'fix a', 'claude-a');
+  edit(a.path, 'src/a.js', 'line 3\n', 'line 3 from L1\n');
+  assert.equal(xyz(root, ['land'], { cwd: a.path }).code, 0);
+  const b = lane(root, y, 'wip b', 'codex');
+  edit(b.path, 'src/b.js', 'line 5\n', 'line 5 from L2\n');
+  writeFileSync(join(y, 'src/c.js'), body(20).replace('line 7\n', 'line 7 unsaved\n'));
+  const head = readFileSync(join(home, 'Z', 'head'), 'utf8');
+
+  const r = xyz(root, ['promote', '--saved', '--no-check'], { cwd: y });
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /Live now: v2/);
+  assert.match(live('src/a.js'), /from L1/, 'landed kept work went live');
+  assert.doesNotMatch(live('src/b.js'), /from L2/, 'open lane stays out');
+  assert.doesNotMatch(live('src/c.js'), /unsaved/, 'unsaved edit in Y stays out');
+  assert.match(readFileSync(join(y, 'src/c.js'), 'utf8'), /unsaved/, 'Y untouched');
+  assert.equal(readFileSync(join(home, 'Z', 'head'), 'utf8'), head, 'Y head untouched');
+
+  // live-not-landed would refuse a plain Y promote; --saved in a script is --yes --saved, so it goes through like --yes
+  assert.equal(xyz(root, ['promote', 'L2', '--no-check'], { cwd: y }).code, 0);
+  assert.match(live('src/b.js'), /from L2/);
+  const plan = JSON.parse(xyz(root, ['promote', '--dry-run', '--saved', '--json'], { cwd: y }).out);
+  assert.deepEqual(plan.blockers, [], 'a scripted --saved plans the same way it promotes: no refusal from waiting lanes');
+  const again = xyz(root, ['promote', '--saved', '--no-check'], { cwd: y });
+  assert.equal(again.code, 0, again.out);
+  assert.match(again.out, /Promoted what was kept to X/);
+  assert.doesNotMatch(live('src/b.js'), /from L2/, 'same as --yes --saved: ships the kept Y state');
+});
+
+test('xyz promote --dry-run and --json print the plan (lanes, files, check scope) and change nothing', () => {
+  const { root, y, home, live } = project();
+  const a = lane(root, y, 'fix a', 'claude-a');
+  edit(a.path, 'src/a.js', 'line 3\n', 'line 3 from L1\n');
+  assert.equal(xyz(root, ['land'], { cwd: a.path }).code, 0);
+  const b = lane(root, y, 'wip b', 'codex');
+  edit(b.path, 'src/b.js', 'line 5\n', 'line 5 from L2\n');
+  writeFileSync(join(y, 'src/c.js'), body(20).replace('line 7\n', 'line 7 unsaved\n'));
+  const versions = () => readdirSync(join(home, 'X', 'versions')).sort();
+  const before = versions(), head = readFileSync(join(home, 'Z', 'head'), 'utf8');
+
+  const dry = xyz(root, ['promote', '--dry-run'], { cwd: y });
+  assert.equal(dry.code, 0, dry.out);
+  assert.match(dry.out, /Promote plan — App \(dry run: nothing was changed\)/);
+  assert.match(dry.out, /Live now: v1/);
+  assert.match(dry.out, /Lanes waiting to go live:/);
+  assert.match(dry.out, /1\) L1\s+claude-a\s+"fix a".*landed · in Y, not live yet/);
+  assert.match(dry.out, /2\) L2\s+codex\s+"wip b".*open · not in Y yet/);
+  assert.match(dry.out, /Nothing was chosen/);
+  assert.deepEqual(versions(), before, 'dry-run made no version');
+
+  // --json with lanes waiting and nothing chosen: the plan as JSON, exit 0, no prompt
+  const planned = xyz(root, ['promote', '--json'], { cwd: y });
+  assert.equal(planned.code, 0, planned.out);
+  const plan = JSON.parse(planned.out);
+  assert.equal(plan.dryRun, true);
+  assert.equal(plan.wouldAsk, true);
+  assert.equal(plan.live.label, 'v1');
+  assert.deepEqual(plan.candidates.map(c => c.id), ['L1', 'L2']);
+  assert.equal(plan.target, null);
+  assert.deepEqual(plan.unsaved.files, ['src/c.js']);
+  assert.deepEqual(versions(), before);
+
+  // naming a lane, --saved or --yes gives the concrete plan, still changing nothing
+  const one = JSON.parse(xyz(root, ['promote', '--dry-run', 'L1', '--json'], { cwd: y }).out);
+  assert.equal(one.target.kind, 'lanes');
+  assert.equal(one.target.lanes[0].id, 'L1');
+  assert.deepEqual(one.target.changed, ['src/a.js']);
+  const kept = JSON.parse(xyz(root, ['promote', '--dry-run', '--saved', '--json'], { cwd: y }).out);
+  assert.equal(kept.target.kind, 'saved');
+  assert.deepEqual(kept.target.changed, ['src/a.js']);
+  const all = JSON.parse(xyz(root, ['promote', '--dry-run', '--yes', '--json'], { cwd: y }).out);
+  assert.equal(all.target.kind, 'y');
+  assert.deepEqual(all.target.changed.sort(), ['src/a.js', 'src/c.js']);
+  assert.deepEqual(versions(), before);
+  assert.equal(readFileSync(join(home, 'Z', 'head'), 'utf8'), head, 'Y head untouched');
+  assert.doesNotMatch(live('src/a.js'), /from L1/, 'nothing went live');
+
+  // --json WITH a choice still promotes and prints the receipt JSON (not a plan)
+  const done = xyz(root, ['promote', '--saved', '--json', '--no-check'], { cwd: y });
+  assert.equal(done.code, 0, done.out);
+  const rec = JSON.parse(done.out);
+  assert.equal(rec.dryRun, undefined);
+  assert.equal(rec.label, 'v2');
+  assert.match(live('src/a.js'), /from L1/);
+});
+
+test('inside a lane, xyz promote --dry-run plans only that lane\'s work and changes nothing', () => {
+  const { root, y, home, live } = project();
+  const a = lane(root, y, 'one', 'claude-a');
+  edit(a.path, 'src/a.js', 'line 2\n', 'line 2 A\n');
+  const r = xyz(root, ['promote', '--dry-run', '--json'], { cwd: a.path });
+  assert.equal(r.code, 0, r.out);
+  const plan = JSON.parse(r.out);
+  assert.equal(plan.target.kind, 'lanes');
+  assert.deepEqual(plan.target.lanes.map(l => l.id), ['L1']);
+  assert.deepEqual(plan.target.changed, ['src/a.js']);
+  assert.equal(plan.wouldAsk, false);
+  assert.match(live('src/a.js'), /line 2\nline 3/, 'live unchanged');
+  assert.equal(existsSync(join(home, 'X', 'versions')), true);
+  assert.equal(readdirSync(join(home, 'X', 'versions')).length, 1);
 });
 
 test('on a terminal, xyz promote lists the lanes and goes live with the ones picked by number', () => {
